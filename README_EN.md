@@ -28,7 +28,6 @@ cd http_only-sandbox-bridge
 ./scripts/start_container.sh \
   --relay "https://bridge.example.com:2087" \
   --worker-token "<WORKER_TOKEN>" \
-  --workdir "$PWD" \
   --scrub-env \
   --daemon
 ```

@@ -28,7 +28,7 @@ fi
 RELAY_URL="${RELAY_URL:-}"
 WORKER_TOKEN="${WORKER_TOKEN:-}"
 NODE_ID="${NODE_ID:-$(hostname)}"
-WORKDIR="${BRIDGE_WORKDIR:-$PWD}"
+WORKDIR="${BRIDGE_WORKDIR:-}"
 DAEMON=0
 EXTRA_ARGS=()
 
@@ -38,7 +38,7 @@ while [[ $# -gt 0 ]]; do
     --worker-token) WORKER_TOKEN="$2"; shift 2 ;;
     --node-id) NODE_ID="$2"; shift 2 ;;
     --workdir) WORKDIR="$2"; shift 2 ;;
-    --no-strict-workdir) EXTRA_ARGS+=("--no-strict-workdir"); shift ;;
+    --strict-workdir) EXTRA_ARGS+=("--strict-workdir"); shift ;;
     --scrub-env) EXTRA_ARGS+=("--scrub-env"); shift ;;
     --max-log-mb) EXTRA_ARGS+=("--max-log-mb" "$2"); shift 2 ;;
     --insecure-tls) EXTRA_ARGS+=("--insecure-tls"); shift ;;
@@ -51,10 +51,10 @@ Usage: ./scripts/start_container.sh --relay <URL> --worker-token <TOKEN> [option
   --relay <url>          VPS Relay URL (e.g. https://bridge.example.com:2087)
   --worker-token <tok>   WORKER_TOKEN printed by start_vps.sh
   --node-id <id>         Node identifier (default: container hostname)
-  --workdir <dir>        Working directory for tasks (default: current directory)
+  --workdir <dir>        Fallback cwd when request omits cwd (default: $HOME or /)
+  --strict-workdir       Optional: restrict cwd and /file strictly inside --workdir
   --scrub-env            Strip common secret env vars from child processes
   --max-log-mb <mb>      Max log size per async job in MB (default: 50)
-  --no-strict-workdir    Allow paths outside --workdir (NOT recommended)
   --insecure-tls         Skip TLS verification for self-signed certs
   --audit-log <path>     Local JSONL audit log path
   --daemon               Run in background (PID in .worker.pid, logs in worker.log)
@@ -102,9 +102,13 @@ CMD=(
   --relay "$RELAY_URL"
   --worker-token "$WORKER_TOKEN"
   --node-id "$NODE_ID"
-  --workdir "$WORKDIR"
-  "${EXTRA_ARGS[@]}"
 )
+if [[ -n "$WORKDIR" ]]; then
+  CMD+=("--workdir" "$WORKDIR")
+fi
+if [[ ${#EXTRA_ARGS[@]} -gt 0 ]]; then
+  CMD+=("${EXTRA_ARGS[@]}")
+fi
 
 if [[ "$DAEMON" -eq 1 ]]; then
   : > "$LOG_FILE"
@@ -142,5 +146,5 @@ if [[ "$DAEMON" -eq 1 ]]; then
   fi
 fi
 
-echo "[INFO] Starting container worker (node_id=${NODE_ID}, workdir=${WORKDIR})..."
+echo "[INFO] Starting container worker (node_id=${NODE_ID})..."
 exec "${CMD[@]}"

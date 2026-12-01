@@ -216,5 +216,15 @@ class BridgeE2ETest(unittest.TestCase):
         self.assertIn("retry_after_sec", resp)
 
 
+    def test_unrestricted_default_path(self) -> None:
+        unrestricted = TaskExecutor(
+            workdir=self.workdir,
+            strict_workdir=False,
+            log_dir=self.logdir,
+        )
+        st, res = unrestricted.execute("exec", {"cmd": "pwd", "cwd": "/tmp"})
+        self.assertEqual(st, 200)
+        self.assertEqual(res["exit_code"], 0)
+
 if __name__ == "__main__":
     unittest.main()

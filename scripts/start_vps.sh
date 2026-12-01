@@ -184,7 +184,6 @@ cat <<EOF
    ./scripts/start_container.sh \\
      --relay "${PUBLIC_URL}" \\
      --worker-token "${WORKER_TOKEN}" \\
-     --workdir "\$PWD" \\
      --scrub-env \\
      --daemon
 

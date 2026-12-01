@@ -91,7 +91,6 @@ cd http_only-sandbox-bridge
 ./scripts/start_container.sh \
   --relay "https://bridge.example.com:2087" \
   --worker-token "<VPS打印的WORKER_TOKEN>" \
-  --workdir "$PWD" \
   --scrub-env \
   --daemon
 
@@ -139,7 +138,7 @@ python3 scripts/verify_bridge.py \
 1. **双 Token 分离 + TTL 自动过期**：`WORKER_TOKEN` 与 `CLIENT_TOKEN` 独立校验（`hmac.compare_digest`），`CLIENT_TOKEN` 默认 4 小时自动过期（`--ttl 14400`）。
 2. **401 限频防扫描**：同一 IP 1 分钟内认证失败达 15 次（可配 `--rate-limit`）自动临时返回 `429` 并静音日志；监听 `127.0.0.1` 时自动启用 `--trust-proxy` 读取 `CF-Connecting-IP` / `X-Forwarded-For`。
 3. **最小信息暴露**：未鉴权的 `/health` 仅返回在线节点数量，不泄露真实 Pod 名称。
-4. **容器侧防护**：默认开启 `--strict-workdir` 路径限制；支持 `--scrub-env` 剔除子进程中无关敏感环境变量（`*_TOKEN`、`*_SECRET`、`AWS_*`、`GITHUB_*`、`HF_*`、`KUBERNETES_*` 等）；异步任务日志默认上限 50MB 防爆盘。
+4. **容器侧防护**：默认不做路径限制（以 `$HOME` 或 `/` 兜底，方便 Agent 访问目标项目任意目录；如需锁定单目录可显式传 `--workdir <dir> --strict-workdir`）；支持 `--scrub-env` 剔除子进程中无关敏感环境变量（`*_TOKEN`、`*_SECRET`、`AWS_*`、`GITHUB_*`、`HF_*`、`KUBERNETES_*` 等）；异步任务日志默认上限 50MB 防爆盘。
 5. **全量审计日志 + 用完即停**：VPS 端记录 JSONL 审计日志（`relay_audit.jsonl`，不含 Token 明文）；执行 `./scripts/start_vps.sh stop` 即可瞬间切断通道。
 
 ---

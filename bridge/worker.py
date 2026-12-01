@@ -524,7 +524,7 @@ class WorkerClient:
             "hostname": socket.gethostname(),
             "platform": platform.platform(),
             "python": platform.python_version(),
-            "workdir": str(self.executor.workdir),
+            "default_cwd": str(self.executor.workdir),
             "strict_workdir": self.executor.strict_workdir,
             "scrub_env": self.executor.scrub_env,
         }
@@ -567,7 +567,7 @@ class WorkerClient:
                     log(
                         "OK",
                         f"Connected to Relay ({self.relay_url}) as node '{self.node_id}' "
-                        f"[workdir={self.executor.workdir}, strict={self.executor.strict_workdir}, "
+                        f"[default_cwd={self.executor.workdir}, strict={self.executor.strict_workdir}, "
                         f"scrub_env={self.executor.scrub_env}]",
                     )
                     connected = True
@@ -623,15 +623,16 @@ def main() -> None:
         default=os.environ.get("NODE_ID", socket.gethostname()),
         help="Unique identifier for this container node",
     )
+    default_cwd = os.environ.get("BRIDGE_WORKDIR") or os.path.expanduser("~") or "/"
     parser.add_argument(
         "--workdir",
-        default=os.environ.get("BRIDGE_WORKDIR", os.getcwd()),
-        help="Default working directory for commands and file operations",
+        default=default_cwd,
+        help="Fallback cwd when a request omits 'cwd' (default: $HOME or /)",
     )
     parser.add_argument(
-        "--no-strict-workdir",
+        "--strict-workdir",
         action="store_true",
-        help="Allow commands/files outside --workdir (NOT recommended)",
+        help="Optional: restrict cwd and /file operations strictly inside --workdir",
     )
     parser.add_argument(
         "--scrub-env",
@@ -667,7 +668,7 @@ def main() -> None:
 
     executor = TaskExecutor(
         workdir=Path(args.workdir),
-        strict_workdir=not args.no_strict_workdir,
+        strict_workdir=args.strict_workdir,
         log_dir=Path(args.log_dir),
         audit_log_path=args.audit_log.strip() or None,
         scrub_env=args.scrub_env,
