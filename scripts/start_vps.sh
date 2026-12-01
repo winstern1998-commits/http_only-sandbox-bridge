@@ -30,7 +30,7 @@ PORT="${RELAY_PORT:-8765}"
 PUBLIC_URL="${PUBLIC_URL:-}"
 CLIENT_TOKEN="${CLIENT_TOKEN:-}"
 WORKER_TOKEN="${WORKER_TOKEN:-}"
-CLIENT_TOKEN_TTL="${CLIENT_TOKEN_TTL:-14400}" # Default: 4 hours
+CLIENT_TOKEN_TTL="${CLIENT_TOKEN_TTL:-604800}" # Default: 7 days
 AUDIT_LOG="${RELAY_AUDIT_LOG:-$ROOT_DIR/relay_audit.jsonl}"
 DAEMON=0
 TRUST_PROXY=0
@@ -57,7 +57,7 @@ Usage: ./scripts/start_vps.sh [options | stop]
   --public-url <url>     Public URL shown in instructions (e.g. https://bridge.example.com:2087)
   --client-token <tok>   Fixed CLIENT_TOKEN for cloud sandboxes (auto-generated if omitted)
   --worker-token <tok>   Fixed WORKER_TOKEN for container workers (auto-generated if omitted)
-  --ttl <seconds>        CLIENT_TOKEN expiration in seconds (default: 14400 = 4h, 0 = never)
+  --ttl <seconds>        CLIENT_TOKEN expiration in seconds (default: 604800 = 7d, 0 = never)
   --rate-limit <n>       Max 401 failures/IP/min before temporary 429 ban (default: 15, 0 = off)
   --trust-proxy          Trust CF-Connecting-IP / X-Forwarded-For (auto-enabled when --host 127.0.0.1)
   --daemon               Run in background (PID in .relay.pid, logs in relay.log)
