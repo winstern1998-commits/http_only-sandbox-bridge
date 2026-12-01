@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-Container-side zero-dependency Worker Agent.
+Container-side zero-dependency Worker Agent (v0.2.0).
 
 Connects OUTBOUND to the VPS Relay over plain HTTP/HTTPS using long-polling:
     - No public IP or inbound port needed on the container
     - No SSH client, SSH keys, or socat needed
     - Pure Python 3 standard library (no pip install needed)
+    - Persistent job metadata + log size cap + optional --scrub-env
 """
 
 import argparse
@@ -30,35 +31,106 @@ from typing import Any, Dict, Optional, Tuple
 from bridge.common import MAX_EXEC_OUTPUT_BYTES, USER_AGENT, audit_log, log
 
 DEFAULT_SHELL = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024  # 50 MB per job
+
+SENSITIVE_ENV_PREFIXES = (
+    "AWS_",
+    "GITHUB_",
+    "GH_",
+    "HF_",
+    "HUGGINGFACE_",
+    "OPENAI_",
+    "ANTHROPIC_",
+    "GEMINI_",
+    "GOOGLE_API",
+    "AZURE_",
+    "KUBERNETES_",
+    "WORKER_TOKEN",
+    "CLIENT_TOKEN",
+)
+SENSITIVE_ENV_SUFFIXES = (
+    "_TOKEN",
+    "_SECRET",
+    "_KEY",
+    "_PASSWORD",
+    "_PASSWD",
+    "_CREDENTIAL",
+    "_CREDENTIALS",
+)
+
+
+def build_subprocess_env(
+    scrub_env: bool, extra_env: Optional[Dict[str, str]] = None
+) -> Dict[str, str]:
+    env = os.environ.copy()
+    if scrub_env:
+        for k in list(env.keys()):
+            upper = k.upper()
+            if upper.startswith(SENSITIVE_ENV_PREFIXES) or upper.endswith(
+                SENSITIVE_ENV_SUFFIXES
+            ):
+                env.pop(k, None)
+    if extra_env:
+        env.update({str(k): str(v) for k, v in extra_env.items()})
+    return env
 
 
 class JobManager:
-    def __init__(self, log_dir: Path) -> None:
+    def __init__(
+        self, log_dir: Path, max_log_bytes: int = DEFAULT_MAX_LOG_BYTES
+    ) -> None:
         self.log_dir = log_dir
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.max_log_bytes = max(1024, max_log_bytes)
         self._lock = threading.Lock()
         self._jobs: Dict[str, Dict[str, Any]] = {}
+        self._load_persisted()
+
+    def _meta_path(self, job_id: str) -> Path:
+        return self.log_dir / f"{job_id}.json"
+
+    def _persist(self, record: Dict[str, Any]) -> None:
+        meta = self._serialize(record)
+        meta["log_path"] = record["log_path"]
+        target = self._meta_path(record["job_id"])
+        try:
+            tmp = target.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, target)
+        except OSError:
+            pass
+
+    def _load_persisted(self) -> None:
+        for meta_file in self.log_dir.glob("*.json"):
+            try:
+                data = json.loads(meta_file.read_text(encoding="utf-8"))
+                jid = data.get("job_id")
+                if not jid:
+                    continue
+                if data.get("status") == "running":
+                    data["status"] = "interrupted"
+                data["proc"] = None
+                data.setdefault("log_path", str(self.log_dir / f"{jid}.log"))
+                self._jobs[jid] = data
+            except Exception:
+                continue
 
     def start_job(
         self,
         cmd: str,
         cwd: str,
-        extra_env: Optional[Dict[str, str]] = None,
+        env: Dict[str, str],
     ) -> Dict[str, Any]:
         job_id = uuid.uuid4().hex[:12]
         log_path = self.log_dir / f"{job_id}.log"
-        env = os.environ.copy()
-        if extra_env:
-            env.update({str(k): str(v) for k, v in extra_env.items()})
 
-        log_fh = open(log_path, "wb")
         proc = subprocess.Popen(
             cmd,
             shell=True,
             executable=DEFAULT_SHELL,
             cwd=cwd,
             env=env,
-            stdout=log_fh,
+            stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             start_new_session=True,
         )
@@ -69,8 +141,8 @@ class JobManager:
             "cwd": cwd,
             "pid": proc.pid,
             "proc": proc,
-            "log_fh": log_fh,
             "log_path": str(log_path),
+            "log_truncated": False,
             "status": "running",
             "exit_code": None,
             "started_at": time.time(),
@@ -78,26 +150,62 @@ class JobManager:
         }
         with self._lock:
             self._jobs[job_id] = record
+            self._persist(record)
 
-        threading.Thread(target=self._watch, args=(job_id,), daemon=True).start()
+        threading.Thread(
+            target=self._pump_and_watch, args=(job_id,), daemon=True
+        ).start()
         return self._serialize(record)
 
-    def _watch(self, job_id: str) -> None:
+    def _pump_and_watch(self, job_id: str) -> None:
         with self._lock:
             record = self._jobs.get(job_id)
         if not record:
             return
-        code = record["proc"].wait()
+        proc = record["proc"]
+        log_path = Path(record["log_path"])
+        written = 0
+        truncated = False
         try:
-            record["log_fh"].flush()
-            record["log_fh"].close()
+            with open(log_path, "wb") as log_fh:
+                assert proc.stdout is not None
+                while True:
+                    chunk = proc.stdout.read(8192)
+                    if not chunk:
+                        break
+                    if not truncated:
+                        remaining = self.max_log_bytes - written
+                        if remaining <= 0:
+                            log_fh.write(b"\n[TRUNCATED: job log exceeded max_log_bytes]\n")
+                            log_fh.flush()
+                            truncated = True
+                        elif len(chunk) <= remaining:
+                            log_fh.write(chunk)
+                            log_fh.flush()
+                            written += len(chunk)
+                        else:
+                            log_fh.write(chunk[:remaining])
+                            log_fh.write(b"\n[TRUNCATED: job log exceeded max_log_bytes]\n")
+                            log_fh.flush()
+                            written += remaining
+                            truncated = True
         except Exception:
             pass
+        finally:
+            try:
+                if proc.stdout:
+                    proc.stdout.close()
+            except Exception:
+                pass
+
+        code = proc.wait()
         with self._lock:
             record["exit_code"] = code
             record["finished_at"] = time.time()
+            record["log_truncated"] = truncated
             if record["status"] == "running":
                 record["status"] = "finished"
+            self._persist(record)
 
     def list_jobs(self) -> list:
         with self._lock:
@@ -136,14 +244,15 @@ class JobManager:
             record = self._jobs.get(job_id)
             if not record:
                 return None
-            proc = record["proc"]
-            if proc.poll() is None:
+            proc = record.get("proc")
+            if proc is not None and proc.poll() is None:
                 sig = signal.SIGKILL if force else signal.SIGTERM
                 try:
                     os.killpg(proc.pid, sig)
                 except ProcessLookupError:
                     pass
                 record["status"] = "killed"
+                self._persist(record)
             return self._serialize(record)
 
     @staticmethod
@@ -155,6 +264,7 @@ class JobManager:
             "pid": record["pid"],
             "status": record["status"],
             "exit_code": record["exit_code"],
+            "log_truncated": bool(record.get("log_truncated", False)),
             "started_at": record["started_at"],
             "finished_at": record["finished_at"],
         }
@@ -167,11 +277,14 @@ class TaskExecutor:
         strict_workdir: bool,
         log_dir: Path,
         audit_log_path: Optional[str] = None,
+        scrub_env: bool = False,
+        max_log_bytes: int = DEFAULT_MAX_LOG_BYTES,
     ) -> None:
         self.workdir = workdir.resolve()
         self.workdir.mkdir(parents=True, exist_ok=True)
         self.strict_workdir = strict_workdir
-        self.jobs = JobManager(log_dir)
+        self.scrub_env = scrub_env
+        self.jobs = JobManager(log_dir, max_log_bytes=max_log_bytes)
         self.audit_log_path = audit_log_path
 
     def _resolve_path(self, raw_path: Optional[str]) -> Tuple[Optional[Path], str]:
@@ -231,10 +344,8 @@ class TaskExecutor:
         except (TypeError, ValueError):
             return 400, {"error": "Invalid timeout"}
 
-        env = os.environ.copy()
-        extra_env = body.get("env")
-        if isinstance(extra_env, dict):
-            env.update({str(k): str(v) for k, v in extra_env.items()})
+        extra_env = body.get("env") if isinstance(body.get("env"), dict) else None
+        env = build_subprocess_env(self.scrub_env, extra_env)
 
         t0 = time.time()
         try:
@@ -279,7 +390,8 @@ class TaskExecutor:
         if not cwd_path.is_dir():
             return 400, {"error": f"cwd is not a directory: {cwd_path}"}
         extra_env = body.get("env") if isinstance(body.get("env"), dict) else None
-        job = self.jobs.start_job(cmd, str(cwd_path), extra_env)
+        env = build_subprocess_env(self.scrub_env, extra_env)
+        job = self.jobs.start_job(cmd, str(cwd_path), env)
         return 202, job
 
     def _handle_jobs_get(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
@@ -414,6 +526,7 @@ class WorkerClient:
             "python": platform.python_version(),
             "workdir": str(self.executor.workdir),
             "strict_workdir": self.executor.strict_workdir,
+            "scrub_env": self.executor.scrub_env,
         }
         status, resp = self._http_json(
             "POST",
@@ -454,7 +567,8 @@ class WorkerClient:
                     log(
                         "OK",
                         f"Connected to Relay ({self.relay_url}) as node '{self.node_id}' "
-                        f"[workdir={self.executor.workdir}, strict={self.executor.strict_workdir}]",
+                        f"[workdir={self.executor.workdir}, strict={self.executor.strict_workdir}, "
+                        f"scrub_env={self.executor.scrub_env}]",
                     )
                     connected = True
                     backoff = 1.0
@@ -520,6 +634,17 @@ def main() -> None:
         help="Allow commands/files outside --workdir (NOT recommended)",
     )
     parser.add_argument(
+        "--scrub-env",
+        action="store_true",
+        help="Strip common secret env vars (*_TOKEN, *_SECRET, AWS_*, GITHUB_*, HF_*, KUBERNETES_*) from child processes",
+    )
+    parser.add_argument(
+        "--max-log-mb",
+        type=int,
+        default=int(os.environ.get("BRIDGE_MAX_LOG_MB", "50")),
+        help="Max log size per async job in MB before truncation (default: 50)",
+    )
+    parser.add_argument(
         "--log-dir",
         default=os.environ.get("BRIDGE_LOG_DIR", "/tmp/sandbox_bridge_jobs"),
     )
@@ -545,6 +670,8 @@ def main() -> None:
         strict_workdir=not args.no_strict_workdir,
         log_dir=Path(args.log_dir),
         audit_log_path=args.audit_log.strip() or None,
+        scrub_env=args.scrub_env,
+        max_log_bytes=max(1, args.max_log_mb) * 1024 * 1024,
     )
     client = WorkerClient(
         relay_url=args.relay,

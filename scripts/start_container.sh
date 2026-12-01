@@ -4,10 +4,32 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+PID_FILE="$ROOT_DIR/.worker.pid"
+LOG_FILE="$ROOT_DIR/worker.log"
+
+if [[ "${1:-}" == "stop" ]]; then
+  if [[ -f "$PID_FILE" ]]; then
+    PID="$(cat "$PID_FILE")"
+    if kill -0 "$PID" 2>/dev/null; then
+      kill "$PID" 2>/dev/null || true
+      sleep 0.5
+      kill -9 "$PID" 2>/dev/null || true
+      echo "[OK] Stopped Container Worker (PID $PID)."
+    else
+      echo "[INFO] Stale PID file found (PID $PID not running)."
+    fi
+    rm -f "$PID_FILE"
+  else
+    echo "[INFO] No running Container Worker PID file ($PID_FILE)."
+  fi
+  exit 0
+fi
+
 RELAY_URL="${RELAY_URL:-}"
 WORKER_TOKEN="${WORKER_TOKEN:-}"
 NODE_ID="${NODE_ID:-$(hostname)}"
 WORKDIR="${BRIDGE_WORKDIR:-$PWD}"
+DAEMON=0
 EXTRA_ARGS=()
 
 while [[ $# -gt 0 ]]; do
@@ -17,18 +39,25 @@ while [[ $# -gt 0 ]]; do
     --node-id) NODE_ID="$2"; shift 2 ;;
     --workdir) WORKDIR="$2"; shift 2 ;;
     --no-strict-workdir) EXTRA_ARGS+=("--no-strict-workdir"); shift ;;
+    --scrub-env) EXTRA_ARGS+=("--scrub-env"); shift ;;
+    --max-log-mb) EXTRA_ARGS+=("--max-log-mb" "$2"); shift 2 ;;
     --insecure-tls) EXTRA_ARGS+=("--insecure-tls"); shift ;;
     --audit-log) EXTRA_ARGS+=("--audit-log" "$2"); shift 2 ;;
+    --daemon) DAEMON=1; shift ;;
     -h|--help)
       cat <<EOF
-Usage: ./scripts/start_container.sh --relay <URL> --worker-token <TOKEN> [options]
-  --relay <url>          VPS Relay URL (e.g. https://bridge.example.com or http://1.2.3.4:8765)
+Usage: ./scripts/start_container.sh --relay <URL> --worker-token <TOKEN> [options | stop]
+  stop                   Stop background daemon started with --daemon
+  --relay <url>          VPS Relay URL (e.g. https://bridge.example.com:2087)
   --worker-token <tok>   WORKER_TOKEN printed by start_vps.sh
   --node-id <id>         Node identifier (default: container hostname)
   --workdir <dir>        Working directory for tasks (default: current directory)
+  --scrub-env            Strip common secret env vars from child processes
+  --max-log-mb <mb>      Max log size per async job in MB (default: 50)
   --no-strict-workdir    Allow paths outside --workdir (NOT recommended)
   --insecure-tls         Skip TLS verification for self-signed certs
   --audit-log <path>     Local JSONL audit log path
+  --daemon               Run in background (PID in .worker.pid, logs in worker.log)
 EOF
       exit 0
       ;;
@@ -45,10 +74,8 @@ if ! command -v python3 >/dev/null 2>&1; then
   echo "[ERROR] python3 is required (Python 3.8+)." >&2
   exit 1
 fi
-
 python3 -c 'import sys; assert sys.version_info >= (3, 8), "Python 3.8+ required"'
 
-# Quick connectivity pre-check against Relay /health
 echo "[INFO] Checking connectivity to ${RELAY_URL}/health ..."
 if ! python3 - "$RELAY_URL" << 'PYEOF'
 import ssl, sys, urllib.request
@@ -70,10 +97,46 @@ then
   exit 1
 fi
 
-echo "[INFO] Starting container worker (node_id=${NODE_ID}, workdir=${WORKDIR})..."
-exec python3 -m bridge.worker \
-  --relay "$RELAY_URL" \
-  --worker-token "$WORKER_TOKEN" \
-  --node-id "$NODE_ID" \
-  --workdir "$WORKDIR" \
+CMD=(
+  python3 -m bridge.worker
+  --relay "$RELAY_URL"
+  --worker-token "$WORKER_TOKEN"
+  --node-id "$NODE_ID"
+  --workdir "$WORKDIR"
   "${EXTRA_ARGS[@]}"
+)
+
+if [[ "$DAEMON" -eq 1 ]]; then
+  : > "$LOG_FILE"
+  nohup "${CMD[@]}" > "$LOG_FILE" 2>&1 &
+  WORKER_PID=$!
+  echo "$WORKER_PID" > "$PID_FILE"
+
+  CONNECTED=0
+  for _ in $(seq 1 24); do
+    if grep -q "\[OK\] Connected to Relay" "$LOG_FILE" 2>/dev/null; then
+      CONNECTED=1
+      break
+    fi
+    if ! kill -0 "$WORKER_PID" 2>/dev/null; then
+      break
+    fi
+    sleep 0.25
+  done
+
+  if [[ "$CONNECTED" -eq 1 ]]; then
+    grep "\[OK\] Connected to Relay" "$LOG_FILE" | head -n 1
+    echo "[OK] Container Worker running in DAEMON mode (PID ${WORKER_PID}, log: ${LOG_FILE})"
+    echo "Stop: ./scripts/start_container.sh stop"
+    exit 0
+  else
+    echo "[ERROR] Worker failed to connect within 6s. Recent log:" >&2
+    tail -n 20 "$LOG_FILE" >&2 || true
+    kill "$WORKER_PID" 2>/dev/null || true
+    rm -f "$PID_FILE"
+    exit 1
+  fi
+fi
+
+echo "[INFO] Starting container worker (node_id=${NODE_ID}, workdir=${WORKDIR})..."
+exec "${CMD[@]}"

@@ -1,6 +1,7 @@
-"""Automated end-to-end tests for Relay + Worker (zero external dependencies)."""
+"""Automated end-to-end tests for Relay + Worker v0.2.0 (zero external dependencies)."""
 
 import json
+import os
 import tempfile
 import threading
 import time
@@ -10,7 +11,7 @@ import urllib.request
 from pathlib import Path
 
 from bridge.relay import RelayHTTPServer, RelayState
-from bridge.worker import TaskExecutor, WorkerClient
+from bridge.worker import JobManager, TaskExecutor, WorkerClient
 
 
 class BridgeE2ETest(unittest.TestCase):
@@ -28,6 +29,9 @@ class BridgeE2ETest(unittest.TestCase):
             worker_token=self.worker_token,
             client_token_ttl=3600,
             audit_log_path=str(self.audit_file),
+            rate_limit_max_failures=4,
+            rate_limit_window_sec=60.0,
+            rate_limit_ban_sec=30.0,
         )
         self.server = RelayHTTPServer(("127.0.0.1", 0), self.state)
         self.port = self.server.server_address[1]
@@ -40,6 +44,8 @@ class BridgeE2ETest(unittest.TestCase):
             workdir=self.workdir,
             strict_workdir=True,
             log_dir=self.logdir,
+            scrub_env=True,
+            max_log_bytes=2048,
         )
         self.worker = WorkerClient(
             relay_url=self.base_url,
@@ -51,7 +57,6 @@ class BridgeE2ETest(unittest.TestCase):
         self.worker_thread = threading.Thread(target=self.worker.run_forever, daemon=True)
         self.worker_thread.start()
 
-        # Wait for worker registration
         for _ in range(40):
             _, health = self._req("GET", "/health", auth=False)
             if health.get("online_node_count", 0) == 1:
@@ -77,9 +82,11 @@ class BridgeE2ETest(unittest.TestCase):
         )
         try:
             with urllib.request.urlopen(req, timeout=15) as resp:
-                return resp.status, json.loads(resp.read().decode("utf-8"))
+                raw = resp.read()
+                return resp.status, (json.loads(raw.decode("utf-8")) if raw else None)
         except urllib.error.HTTPError as exc:
-            return exc.code, json.loads(exc.read().decode("utf-8"))
+            raw = exc.read()
+            return exc.code, (json.loads(raw.decode("utf-8")) if raw else None)
 
     def test_health_help_and_auth(self) -> None:
         st, health = self._req("GET", "/health", auth=False)
@@ -90,17 +97,22 @@ class BridgeE2ETest(unittest.TestCase):
         st, help_doc = self._req("GET", "/help", auth=False)
         self.assertEqual(st, 200)
         self.assertIn("POST /exec", help_doc["endpoints"])
+        self.assertIn("POST /mcp", help_doc["endpoints"])
 
         st, _ = self._req("GET", "/nodes", auth=False)
         self.assertEqual(st, 401)
         st, _ = self._req("GET", "/nodes", token="wrong_token")
         self.assertEqual(st, 401)
 
-    def test_exec_sync(self) -> None:
-        st, res = self._req("POST", "/exec", {"cmd": "echo hello_bridge"})
-        self.assertEqual(st, 200)
-        self.assertEqual(res["exit_code"], 0)
-        self.assertEqual(res["stdout"].strip(), "hello_bridge")
+    def test_exec_and_scrub_env(self) -> None:
+        os.environ["DUMMY_TEST_SECRET"] = "top_secret_val"
+        try:
+            st, res = self._req("POST", "/exec", {"cmd": "echo hello_bridge:$DUMMY_TEST_SECRET"})
+            self.assertEqual(st, 200)
+            self.assertEqual(res["exit_code"], 0)
+            self.assertEqual(res["stdout"].strip(), "hello_bridge:")
+        finally:
+            os.environ.pop("DUMMY_TEST_SECRET", None)
 
     def test_file_rw_and_strict_workdir(self) -> None:
         st, res = self._req(
@@ -115,31 +127,93 @@ class BridgeE2ETest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(res["content"], "alpha\nbeta\n")
 
-        # Strict workdir must block path traversal
         st, _ = self._req("GET", "/file?path=../../etc/passwd")
         self.assertEqual(st, 403)
         st, _ = self._req("POST", "/exec", {"cmd": "ls", "cwd": "/tmp"})
         self.assertEqual(st, 403)
 
-    def test_async_job_and_incremental_logs(self) -> None:
+    def test_async_job_persistence_and_log_cap(self) -> None:
         st, job = self._req(
-            "POST", "/jobs", {"cmd": "echo part1; sleep 0.2; echo part2"}
+            "POST",
+            "/jobs",
+            {"cmd": "python3 -c 'print(\"A\" * 5000)'"},
         )
         self.assertEqual(st, 202)
         jid = job["job_id"]
 
-        time.sleep(0.6)
-        st, poll = self._req("GET", f"/jobs/{jid}?offset=0")
+        for _ in range(30):
+            st, poll = self._req("GET", f"/jobs/{jid}?offset=0")
+            if poll.get("status") == "finished":
+                break
+            time.sleep(0.1)
+
         self.assertEqual(st, 200)
         self.assertEqual(poll["status"], "finished")
         self.assertEqual(poll["exit_code"], 0)
-        self.assertIn("part1", poll["output"])
-        self.assertIn("part2", poll["output"])
-        self.assertTrue(poll["eof"])
+        self.assertTrue(poll["log_truncated"])
+        self.assertIn("[TRUNCATED:", poll["output"])
 
-        # Audit log should have recorded requests
+        # Re-instantiate JobManager on the same log_dir to verify persistence
+        reloaded = JobManager(self.logdir)
+        persisted = reloaded.get_job(jid)
+        self.assertIsNotNone(persisted)
+        self.assertEqual(persisted["status"], "finished")
+        self.assertEqual(persisted["exit_code"], 0)
+
         self.assertTrue(self.audit_file.exists())
         self.assertGreater(len(self.audit_file.read_text().splitlines()), 0)
+
+    def test_mcp_protocol(self) -> None:
+        # 1. initialize
+        st, resp = self._req(
+            "POST",
+            "/mcp",
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        )
+        self.assertEqual(st, 200)
+        self.assertIn("protocolVersion", resp["result"])
+        self.assertIn("tools", resp["result"]["capabilities"])
+
+        # 2. notification
+        st, _ = self._req(
+            "POST",
+            "/mcp",
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        self.assertEqual(st, 202)
+
+        # 3. tools/list
+        st, resp = self._req(
+            "POST", "/mcp", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+        )
+        self.assertEqual(st, 200)
+        names = {t["name"] for t in resp["result"]["tools"]}
+        self.assertTrue({"list_nodes", "exec_command", "start_job", "poll_job", "read_file", "write_file"}.issubset(names))
+
+        # 4. tools/call -> exec_command
+        st, resp = self._req(
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "exec_command", "arguments": {"cmd": "echo mcp_ok"}},
+            },
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(resp["result"]["isError"])
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        self.assertEqual(payload["stdout"].strip(), "mcp_ok")
+
+    def test_rate_limiting(self) -> None:
+        # Trigger 4 failed auth attempts -> 5th should return 429
+        for _ in range(4):
+            st, _ = self._req("GET", "/nodes", token="bad_token")
+            self.assertEqual(st, 401)
+        st, resp = self._req("GET", "/nodes", token="bad_token")
+        self.assertEqual(st, 429)
+        self.assertIn("retry_after_sec", resp)
 
 
 if __name__ == "__main__":
