@@ -175,7 +175,7 @@ class RelayHandler(BaseHTTPRequestHandler):
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress noisy polling logs; important events are logged explicitly.
-        if "/_internal/worker/poll" in (args[0] if args else ""):
+        if args and isinstance(args[0], str) and "/_internal/worker/poll" in args[0]:
             return
         log("HTTP", f"{self.address_string()} - {format % args}")
 
@@ -268,7 +268,6 @@ class RelayHandler(BaseHTTPRequestHandler):
                 {
                     "status": "ok",
                     "online_node_count": len(online),
-                    "online_nodes": online,
                 },
             )
             return

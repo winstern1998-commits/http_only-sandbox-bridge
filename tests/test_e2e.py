@@ -84,7 +84,8 @@ class BridgeE2ETest(unittest.TestCase):
     def test_health_help_and_auth(self) -> None:
         st, health = self._req("GET", "/health", auth=False)
         self.assertEqual(st, 200)
-        self.assertEqual(health["online_nodes"], ["test-pod-01"])
+        self.assertEqual(health["online_node_count"], 1)
+        self.assertNotIn("online_nodes", health)
 
         st, help_doc = self._req("GET", "/help", auth=False)
         self.assertEqual(st, 200)

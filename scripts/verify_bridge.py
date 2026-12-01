@@ -15,7 +15,7 @@ import urllib.request
 
 
 def request_json(url, method="GET", token=None, body=None, timeout=20):
-    headers = {"User-Agent": "http-only-sandbox-bridge-verifier/0.1"}
+    headers = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = None
@@ -39,7 +39,7 @@ def main():
 
     st, health = request_json(f"{base}/health")
     assert st == 200 and health.get("status") == "ok", f"Bad /health: {health}"
-    print(f"[OK] /health -> online_nodes={health.get('online_nodes')}")
+    print(f"[OK] /health -> online_node_count={health.get('online_node_count')}")
     if health.get("online_node_count", 0) == 0:
         print("[ERROR] Relay is up, but 0 container workers are online.", file=sys.stderr)
         sys.exit(1)

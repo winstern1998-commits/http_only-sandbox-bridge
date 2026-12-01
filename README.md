@@ -66,6 +66,7 @@
 | **VPS & 容器** | 已安装 **Python 3.8+** | `python3 --version`；无需 `pip`、无需 `apt update` |
 | **目标容器** | 具备**出站访问** VPS 监听端口的能力（HTTP/HTTPS） | `curl -m 5 http://<VPS_IP>:8765/health` 应返回 `{"status":"ok"}`；容器无需公网 IP |
 | **云端 AI 沙盒** | 能出站访问 VPS 监听端口 | 少数云端沙盒仅放行 `80/443` 端口；若 `8765` 超时，请将 VPS 监听端口改为 `80` 或用 Caddy 挂 `443` |
+| **Cloudflare 橙云代理（可选）** | 若通过 Cloudflare 橙云反代，需使用 CF 支持的 HTTPS 端口（`443`/`2053`/`2083`/`2087`/`2096`/`8443`） | 本项目已内置常规浏览器 `User-Agent`，避免被 Cloudflare WAF 拦截 `Python-urllib` 默认 UA 导致 `403` |
 | **拉取代码** | VPS 与容器可访问 GitHub（或通过镜像/拷贝传入代码） | 若容器无法直连 GitHub，可打包上传到容器共享存储 |
 
 ### 备选方案（SSH 反向隧道 + socat）额外前提

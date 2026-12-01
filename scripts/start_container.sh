@@ -55,7 +55,11 @@ import ssl, sys, urllib.request
 url = sys.argv[1].rstrip("/") + "/health"
 ctx = ssl._create_unverified_context()
 try:
-    with urllib.request.urlopen(url, timeout=8, context=ctx) as resp:
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
+    )
+    with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
         assert resp.status == 200
 except Exception as exc:
     print(f"[ERROR] Cannot reach VPS Relay at {url}: {exc}", file=sys.stderr)
