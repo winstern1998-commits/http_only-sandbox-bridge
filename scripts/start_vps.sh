@@ -109,7 +109,27 @@ if [[ "$TRUST_PROXY" -eq 1 ]]; then
   CMD+=("--trust-proxy")
 fi
 
+# Pre-check: fail fast if the target port is already occupied
+if python3 - "$HOST" "$PORT" << 'PYCHK'
+import socket, sys
+host, port = sys.argv[1], int(sys.argv[2])
+probe_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(1.0)
+try:
+    in_use = (s.connect_ex((probe_host, port)) == 0)
+finally:
+    s.close()
+sys.exit(0 if in_use else 1)
+PYCHK
+then
+  echo "[ERROR] Port ${PORT} is already in use on ${HOST}." >&2
+  echo "[HINT] Stop the previous relay first (./scripts/start_vps.sh stop) or check: ss -ltnp | grep :${PORT}" >&2
+  exit 1
+fi
+
 if [[ "$DAEMON" -eq 1 ]]; then
+  : > "$LOG_FILE"
   nohup "${CMD[@]}" > "$LOG_FILE" 2>&1 &
   RELAY_PID=$!
   echo "$RELAY_PID" > "$PID_FILE"
@@ -127,16 +147,25 @@ fi
 
 READY=0
 for _ in $(seq 1 20); do
-  if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/health', timeout=2).read()" >/dev/null 2>&1; then
-    READY=1
+  if ! kill -0 "$RELAY_PID" 2>/dev/null; then
     break
+  fi
+  if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/health', timeout=2).read()" >/dev/null 2>&1; then
+    if kill -0 "$RELAY_PID" 2>/dev/null; then
+      READY=1
+      break
+    fi
   fi
   sleep 0.25
 done
 
 if [[ "$READY" -ne 1 ]]; then
-  echo "[ERROR] Relay failed to start on ${HOST}:${PORT}. Check if the port is already in use." >&2
-  [[ "$DAEMON" -eq 1 ]] && rm -f "$PID_FILE"
+  echo "[ERROR] Relay failed to start on ${HOST}:${PORT}." >&2
+  if [[ "$DAEMON" -eq 1 && -f "$LOG_FILE" ]]; then
+    echo "--- relay.log ---" >&2
+    tail -n 20 "$LOG_FILE" >&2 || true
+    rm -f "$PID_FILE"
+  fi
   exit 1
 fi
 
