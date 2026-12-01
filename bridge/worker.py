@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""
+Container-side zero-dependency Worker Agent.
+
+Connects OUTBOUND to the VPS Relay over plain HTTP/HTTPS using long-polling:
+    - No public IP or inbound port needed on the container
+    - No SSH client, SSH keys, or socat needed
+    - Pure Python 3 standard library (no pip install needed)
+"""
+
+import argparse
+import base64
+import json
+import os
+import platform
+import signal
+import socket
+import ssl
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+from bridge.common import MAX_EXEC_OUTPUT_BYTES, USER_AGENT, audit_log, log
+
+DEFAULT_SHELL = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
+
+
+class JobManager:
+    def __init__(self, log_dir: Path) -> None:
+        self.log_dir = log_dir
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._jobs: Dict[str, Dict[str, Any]] = {}
+
+    def start_job(
+        self,
+        cmd: str,
+        cwd: str,
+        extra_env: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        job_id = uuid.uuid4().hex[:12]
+        log_path = self.log_dir / f"{job_id}.log"
+        env = os.environ.copy()
+        if extra_env:
+            env.update({str(k): str(v) for k, v in extra_env.items()})
+
+        log_fh = open(log_path, "wb")
+        proc = subprocess.Popen(
+            cmd,
+            shell=True,
+            executable=DEFAULT_SHELL,
+            cwd=cwd,
+            env=env,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+        record = {
+            "job_id": job_id,
+            "cmd": cmd,
+            "cwd": cwd,
+            "pid": proc.pid,
+            "proc": proc,
+            "log_fh": log_fh,
+            "log_path": str(log_path),
+            "status": "running",
+            "exit_code": None,
+            "started_at": time.time(),
+            "finished_at": None,
+        }
+        with self._lock:
+            self._jobs[job_id] = record
+
+        threading.Thread(target=self._watch, args=(job_id,), daemon=True).start()
+        return self._serialize(record)
+
+    def _watch(self, job_id: str) -> None:
+        with self._lock:
+            record = self._jobs.get(job_id)
+        if not record:
+            return
+        code = record["proc"].wait()
+        try:
+            record["log_fh"].flush()
+            record["log_fh"].close()
+        except Exception:
+            pass
+        with self._lock:
+            record["exit_code"] = code
+            record["finished_at"] = time.time()
+            if record["status"] == "running":
+                record["status"] = "finished"
+
+    def list_jobs(self) -> list:
+        with self._lock:
+            return [self._serialize(r) for r in self._jobs.values()]
+
+    def get_job(
+        self, job_id: str, offset: int = 0, limit: int = 65536
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if not record:
+                return None
+            meta = self._serialize(record)
+            log_path = Path(record["log_path"])
+
+        offset = max(0, offset)
+        limit = max(1, min(limit, 512 * 1024))
+        chunk = b""
+        file_size = 0
+        if log_path.exists():
+            file_size = log_path.stat().st_size
+            with open(log_path, "rb") as fh:
+                fh.seek(offset)
+                chunk = fh.read(limit)
+
+        next_offset = offset + len(chunk)
+        meta["offset"] = offset
+        meta["next_offset"] = next_offset
+        meta["total_bytes"] = file_size
+        meta["eof"] = meta["status"] != "running" and next_offset >= file_size
+        meta["output"] = chunk.decode("utf-8", errors="replace")
+        return meta
+
+    def kill_job(self, job_id: str, force: bool = False) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            record = self._jobs.get(job_id)
+            if not record:
+                return None
+            proc = record["proc"]
+            if proc.poll() is None:
+                sig = signal.SIGKILL if force else signal.SIGTERM
+                try:
+                    os.killpg(proc.pid, sig)
+                except ProcessLookupError:
+                    pass
+                record["status"] = "killed"
+            return self._serialize(record)
+
+    @staticmethod
+    def _serialize(record: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "job_id": record["job_id"],
+            "cmd": record["cmd"],
+            "cwd": record["cwd"],
+            "pid": record["pid"],
+            "status": record["status"],
+            "exit_code": record["exit_code"],
+            "started_at": record["started_at"],
+            "finished_at": record["finished_at"],
+        }
+
+
+class TaskExecutor:
+    def __init__(
+        self,
+        workdir: Path,
+        strict_workdir: bool,
+        log_dir: Path,
+        audit_log_path: Optional[str] = None,
+    ) -> None:
+        self.workdir = workdir.resolve()
+        self.workdir.mkdir(parents=True, exist_ok=True)
+        self.strict_workdir = strict_workdir
+        self.jobs = JobManager(log_dir)
+        self.audit_log_path = audit_log_path
+
+    def _resolve_path(self, raw_path: Optional[str]) -> Tuple[Optional[Path], str]:
+        if not raw_path:
+            target = self.workdir
+        else:
+            p = Path(raw_path)
+            target = p.resolve() if p.is_absolute() else (self.workdir / p).resolve()
+
+        if self.strict_workdir:
+            try:
+                target.relative_to(self.workdir)
+            except ValueError:
+                return None, f"Path escapes workdir ({self.workdir}): {target}"
+        return target, ""
+
+    def execute(self, action: str, payload: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        audit_log(
+            self.audit_log_path,
+            {
+                "action": action,
+                "cmd": payload.get("cmd"),
+                "path": payload.get("path"),
+                "job_id": payload.get("job_id"),
+            },
+        )
+        try:
+            if action == "exec":
+                return self._handle_exec(payload)
+            if action == "jobs_start":
+                return self._handle_jobs_start(payload)
+            if action == "jobs_list":
+                return 200, {"jobs": self.jobs.list_jobs()}
+            if action == "jobs_get":
+                return self._handle_jobs_get(payload)
+            if action == "jobs_kill":
+                return self._handle_jobs_kill(payload)
+            if action == "file_read":
+                return self._handle_file_read(payload)
+            if action == "file_write":
+                return self._handle_file_write(payload)
+            return 400, {"error": f"Unsupported action: {action}"}
+        except Exception as exc:
+            return 500, {"error": f"Worker execution error: {exc}"}
+
+    def _handle_exec(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        cmd = body.get("cmd")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return 400, {"error": "'cmd' must be a non-empty string"}
+        cwd_path, err = self._resolve_path(body.get("cwd"))
+        if cwd_path is None:
+            return 403, {"error": err}
+        if not cwd_path.is_dir():
+            return 400, {"error": f"cwd is not a directory: {cwd_path}"}
+        try:
+            timeout = max(1.0, min(float(body.get("timeout", 30)), 120.0))
+        except (TypeError, ValueError):
+            return 400, {"error": "Invalid timeout"}
+
+        env = os.environ.copy()
+        extra_env = body.get("env")
+        if isinstance(extra_env, dict):
+            env.update({str(k): str(v) for k, v in extra_env.items()})
+
+        t0 = time.time()
+        try:
+            res = subprocess.run(
+                cmd,
+                shell=True,
+                executable=DEFAULT_SHELL,
+                cwd=str(cwd_path),
+                env=env,
+                capture_output=True,
+                timeout=timeout,
+            )
+            duration = round(time.time() - t0, 3)
+            return 200, {
+                "exit_code": res.returncode,
+                "stdout": res.stdout[:MAX_EXEC_OUTPUT_BYTES].decode("utf-8", errors="replace"),
+                "stderr": res.stderr[:MAX_EXEC_OUTPUT_BYTES].decode("utf-8", errors="replace"),
+                "stdout_truncated": len(res.stdout) > MAX_EXEC_OUTPUT_BYTES,
+                "stderr_truncated": len(res.stderr) > MAX_EXEC_OUTPUT_BYTES,
+                "timed_out": False,
+                "duration_sec": duration,
+            }
+        except subprocess.TimeoutExpired as exc:
+            duration = round(time.time() - t0, 3)
+            out = (exc.stdout or b"")[:MAX_EXEC_OUTPUT_BYTES]
+            err_b = (exc.stderr or b"")[:MAX_EXEC_OUTPUT_BYTES]
+            return 200, {
+                "exit_code": None,
+                "stdout": out.decode("utf-8", errors="replace") if isinstance(out, bytes) else out,
+                "stderr": err_b.decode("utf-8", errors="replace") if isinstance(err_b, bytes) else err_b,
+                "timed_out": True,
+                "duration_sec": duration,
+            }
+
+    def _handle_jobs_start(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        cmd = body.get("cmd")
+        if not isinstance(cmd, str) or not cmd.strip():
+            return 400, {"error": "'cmd' must be a non-empty string"}
+        cwd_path, err = self._resolve_path(body.get("cwd"))
+        if cwd_path is None:
+            return 403, {"error": err}
+        if not cwd_path.is_dir():
+            return 400, {"error": f"cwd is not a directory: {cwd_path}"}
+        extra_env = body.get("env") if isinstance(body.get("env"), dict) else None
+        job = self.jobs.start_job(cmd, str(cwd_path), extra_env)
+        return 202, job
+
+    def _handle_jobs_get(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        job_id = str(body.get("job_id", ""))
+        offset = int(body.get("offset", 0))
+        limit = int(body.get("limit", 65536))
+        info = self.jobs.get_job(job_id, offset=offset, limit=limit)
+        if info is None:
+            return 404, {"error": "Job not found"}
+        return 200, info
+
+    def _handle_jobs_kill(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        job_id = str(body.get("job_id", ""))
+        force = bool(body.get("force", False))
+        info = self.jobs.kill_job(job_id, force=force)
+        if info is None:
+            return 404, {"error": "Job not found"}
+        return 200, info
+
+    def _handle_file_read(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        target, err = self._resolve_path(body.get("path"))
+        if target is None:
+            return 403, {"error": err}
+        if not target.exists() or not target.is_file():
+            return 404, {"error": f"File not found: {target}"}
+        encoding = str(body.get("encoding", "utf-8"))
+        offset = max(0, int(body.get("offset", 0)))
+        limit = max(1, min(int(body.get("limit", 262144)), 2 * 1024 * 1024))
+        total = target.stat().st_size
+        with open(target, "rb") as fh:
+            fh.seek(offset)
+            data = fh.read(limit)
+        content = (
+            base64.b64encode(data).decode("ascii")
+            if encoding == "base64"
+            else data.decode("utf-8", errors="replace")
+        )
+        return 200, {
+            "path": str(target),
+            "encoding": encoding,
+            "offset": offset,
+            "next_offset": offset + len(data),
+            "total_bytes": total,
+            "eof": offset + len(data) >= total,
+            "content": content,
+        }
+
+    def _handle_file_write(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        raw_p = body.get("path")
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            return 400, {"error": "'path' is required"}
+        target, err = self._resolve_path(raw_p)
+        if target is None:
+            return 403, {"error": err}
+        content = body.get("content")
+        if not isinstance(content, str):
+            return 400, {"error": "'content' must be a string"}
+        encoding = str(body.get("encoding", "utf-8"))
+        try:
+            raw_bytes = (
+                base64.b64decode(content)
+                if encoding == "base64"
+                else content.encode("utf-8")
+            )
+        except Exception as exc:
+            return 400, {"error": f"Failed to decode content: {exc}"}
+        if body.get("mkdir", True):
+            target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp_bridge_")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw_bytes)
+            os.replace(tmp_name, target)
+        except Exception as exc:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            return 500, {"error": f"Write failed: {exc}"}
+        return 200, {"path": str(target), "bytes_written": len(raw_bytes)}
+
+
+class WorkerClient:
+    def __init__(
+        self,
+        relay_url: str,
+        worker_token: str,
+        node_id: str,
+        executor: TaskExecutor,
+        poll_wait: int = 25,
+        insecure_tls: bool = False,
+    ) -> None:
+        self.relay_url = relay_url.rstrip("/")
+        self.worker_token = worker_token
+        self.node_id = node_id
+        self.executor = executor
+        self.poll_wait = poll_wait
+        self._stop = threading.Event()
+        self._ssl_ctx = None
+        if insecure_tls:
+            self._ssl_ctx = ssl._create_unverified_context()
+
+    def _http_json(
+        self,
+        method: str,
+        path: str,
+        body: Optional[Dict[str, Any]] = None,
+        timeout: float = 35.0,
+    ) -> Tuple[int, Optional[Dict[str, Any]]]:
+        headers = {
+            "X-Worker-Token": self.worker_token,
+            "User-Agent": USER_AGENT,
+        }
+        data = None
+        if body is not None:
+            data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(
+            f"{self.relay_url}{path}", data=data, headers=headers, method=method
+        )
+        with urllib.request.urlopen(req, timeout=timeout, context=self._ssl_ctx) as resp:
+            status = resp.status
+            raw = resp.read()
+            if not raw:
+                return status, None
+            return status, json.loads(raw.decode("utf-8"))
+
+    def register(self) -> Dict[str, Any]:
+        meta = {
+            "hostname": socket.gethostname(),
+            "platform": platform.platform(),
+            "python": platform.python_version(),
+            "workdir": str(self.executor.workdir),
+            "strict_workdir": self.executor.strict_workdir,
+        }
+        status, resp = self._http_json(
+            "POST",
+            "/_internal/worker/register",
+            {"node_id": self.node_id, "meta": meta},
+            timeout=15.0,
+        )
+        if status != 200 or not resp:
+            raise RuntimeError(f"Register failed: status={status} resp={resp}")
+        return resp
+
+    def _run_task(self, task: Dict[str, Any]) -> None:
+        req_id = task["request_id"]
+        action = task["action"]
+        payload = task.get("payload", {})
+        status_code, result = self.executor.execute(action, payload)
+        try:
+            self._http_json(
+                "POST",
+                "/_internal/worker/result",
+                {
+                    "request_id": req_id,
+                    "status_code": status_code,
+                    "payload": result,
+                },
+                timeout=30.0,
+            )
+        except Exception as exc:
+            log("ERROR", f"Failed to post result for {req_id}: {exc}")
+
+    def run_forever(self) -> None:
+        backoff = 1.0
+        connected = False
+        while not self._stop.is_set():
+            try:
+                if not connected:
+                    self.register()
+                    log(
+                        "OK",
+                        f"Connected to Relay ({self.relay_url}) as node '{self.node_id}' "
+                        f"[workdir={self.executor.workdir}, strict={self.executor.strict_workdir}]",
+                    )
+                    connected = True
+                    backoff = 1.0
+
+                q = urllib.parse.urlencode(
+                    {"node_id": self.node_id, "wait": self.poll_wait}
+                )
+                status, task = self._http_json(
+                    "GET",
+                    f"/_internal/worker/poll?{q}",
+                    timeout=self.poll_wait + 15.0,
+                )
+                if status == 200 and task:
+                    threading.Thread(
+                        target=self._run_task, args=(task,), daemon=True
+                    ).start()
+            except urllib.error.HTTPError as exc:
+                connected = False
+                log("ERROR", f"Relay HTTP error {exc.code}: {exc.reason}")
+                if exc.code == 401:
+                    log("ERROR", "Authentication failed: check --worker-token")
+                    time.sleep(min(backoff, 10.0))
+                else:
+                    time.sleep(backoff)
+                backoff = min(backoff * 2.0, 15.0)
+            except Exception as exc:
+                connected = False
+                log("WARN", f"Connection lost ({exc}); retrying in {backoff:.0f}s...")
+                time.sleep(backoff)
+                backoff = min(backoff * 2.0, 15.0)
+
+    def stop(self) -> None:
+        self._stop.set()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Container-side zero-dependency Worker for http_only-sandbox-bridge"
+    )
+    parser.add_argument(
+        "--relay",
+        default=os.environ.get("RELAY_URL", ""),
+        help="VPS Relay URL, e.g. https://bridge.example.com or http://1.2.3.4:8765",
+    )
+    parser.add_argument(
+        "--worker-token",
+        default=os.environ.get("WORKER_TOKEN", ""),
+        help="Shared WORKER_TOKEN printed by the VPS Relay",
+    )
+    parser.add_argument(
+        "--node-id",
+        default=os.environ.get("NODE_ID", socket.gethostname()),
+        help="Unique identifier for this container node",
+    )
+    parser.add_argument(
+        "--workdir",
+        default=os.environ.get("BRIDGE_WORKDIR", os.getcwd()),
+        help="Default working directory for commands and file operations",
+    )
+    parser.add_argument(
+        "--no-strict-workdir",
+        action="store_true",
+        help="Allow commands/files outside --workdir (NOT recommended)",
+    )
+    parser.add_argument(
+        "--log-dir",
+        default=os.environ.get("BRIDGE_LOG_DIR", "/tmp/sandbox_bridge_jobs"),
+    )
+    parser.add_argument(
+        "--audit-log",
+        default=os.environ.get("WORKER_AUDIT_LOG", ""),
+        help="Optional JSONL path to log executed actions locally",
+    )
+    parser.add_argument(
+        "--insecure-tls",
+        action="store_true",
+        help="Skip TLS certificate verification (for self-signed certs only)",
+    )
+    args = parser.parse_args()
+
+    if not args.relay:
+        parser.error("--relay (or RELAY_URL) is required")
+    if not args.worker_token:
+        parser.error("--worker-token (or WORKER_TOKEN) is required")
+
+    executor = TaskExecutor(
+        workdir=Path(args.workdir),
+        strict_workdir=not args.no_strict_workdir,
+        log_dir=Path(args.log_dir),
+        audit_log_path=args.audit_log.strip() or None,
+    )
+    client = WorkerClient(
+        relay_url=args.relay,
+        worker_token=args.worker_token,
+        node_id=args.node_id,
+        executor=executor,
+        insecure_tls=args.insecure_tls,
+    )
+    try:
+        client.run_forever()
+    except KeyboardInterrupt:
+        log("INFO", "Worker shutting down...")
+        client.stop()
+
+
+if __name__ == "__main__":
+    main()

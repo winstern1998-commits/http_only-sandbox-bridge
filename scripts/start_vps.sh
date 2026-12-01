@@ -1,0 +1,124 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT_DIR"
+
+HOST="${RELAY_HOST:-0.0.0.0}"
+PORT="${RELAY_PORT:-8765}"
+PUBLIC_URL="${PUBLIC_URL:-}"
+CLIENT_TOKEN="${CLIENT_TOKEN:-}"
+WORKER_TOKEN="${WORKER_TOKEN:-}"
+CLIENT_TOKEN_TTL="${CLIENT_TOKEN_TTL:-14400}" # Default: 4 hours
+AUDIT_LOG="${RELAY_AUDIT_LOG:-$ROOT_DIR/relay_audit.jsonl}"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host) HOST="$2"; shift 2 ;;
+    --port) PORT="$2"; shift 2 ;;
+    --public-url) PUBLIC_URL="$2"; shift 2 ;;
+    --client-token) CLIENT_TOKEN="$2"; shift 2 ;;
+    --worker-token) WORKER_TOKEN="$2"; shift 2 ;;
+    --ttl) CLIENT_TOKEN_TTL="$2"; shift 2 ;;
+    --audit-log) AUDIT_LOG="$2"; shift 2 ;;
+    -h|--help)
+      cat <<EOF
+Usage: ./scripts/start_vps.sh [options]
+  --host <ip>            Bind address (default: 0.0.0.0)
+  --port <port>          Listen port (default: 8765)
+  --public-url <url>     Public URL shown in instructions (e.g. https://bridge.example.com)
+  --client-token <tok>   Fixed CLIENT_TOKEN for cloud sandboxes (auto-generated if omitted)
+  --worker-token <tok>   Fixed WORKER_TOKEN for container workers (auto-generated if omitted)
+  --ttl <seconds>        CLIENT_TOKEN expiration in seconds (default: 14400 = 4h, 0 = never)
+  --audit-log <path>     Audit log JSONL path (default: ./relay_audit.jsonl)
+EOF
+      exit 0
+      ;;
+    *) echo "[ERROR] Unknown argument: $1" >&2; exit 1 ;;
+  esac
+done
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "[ERROR] python3 is required (Python 3.8+)." >&2
+  exit 1
+fi
+
+python3 -c 'import sys; assert sys.version_info >= (3, 8), "Python 3.8+ required"'
+
+if [[ -z "$CLIENT_TOKEN" ]]; then
+  CLIENT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+fi
+if [[ -z "$WORKER_TOKEN" ]]; then
+  WORKER_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(24))')"
+fi
+
+if [[ -z "$PUBLIC_URL" ]]; then
+  DETECTED_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+  if [[ -n "$DETECTED_IP" ]]; then
+    PUBLIC_URL="http://${DETECTED_IP}:${PORT}"
+  else
+    PUBLIC_URL="http://<YOUR_VPS_PUBLIC_IP>:${PORT}"
+  fi
+fi
+
+python3 -m bridge.relay \
+  --host "$HOST" \
+  --port "$PORT" \
+  --client-token "$CLIENT_TOKEN" \
+  --worker-token "$WORKER_TOKEN" \
+  --client-token-ttl "$CLIENT_TOKEN_TTL" \
+  --audit-log "$AUDIT_LOG" &
+RELAY_PID=$!
+
+cleanup() {
+  if kill -0 "$RELAY_PID" 2>/dev/null; then
+    kill "$RELAY_PID" 2>/dev/null || true
+    wait "$RELAY_PID" 2>/dev/null || true
+  fi
+}
+trap cleanup INT TERM EXIT
+
+# Wait for local health check
+READY=0
+for _ in $(seq 1 20); do
+  if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:${PORT}/health', timeout=2).read()" >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 0.25
+done
+
+if [[ "$READY" -ne 1 ]]; then
+  echo "[ERROR] Relay failed to start on ${HOST}:${PORT}. Check if the port is already in use." >&2
+  exit 1
+fi
+
+cat <<EOF
+
+========================================================================
+[OK] VPS Relay is running and passed local /health check!
+========================================================================
+
+1. Make sure VPS firewall & cloud security group allow inbound TCP ${PORT}
+   (or 443 if using Caddy/Nginx HTTPS).
+
+2. Run this command inside your target container:
+
+   ./scripts/start_container.sh \\
+     --relay "${PUBLIC_URL}" \\
+     --worker-token "${WORKER_TOKEN}" \\
+     --workdir "\$PWD"
+
+3. Once the container prints [OK], send this to your HTTP-only Cloud AI Sandbox:
+
+   Bridge URL: ${PUBLIC_URL}
+   Client Token: ${CLIENT_TOKEN}
+   (Read GET ${PUBLIC_URL}/help for full API usage; Authorization: Bearer <Client Token>)
+
+Audit log: ${AUDIT_LOG}
+Press Ctrl+C to stop the relay and revoke access immediately.
+========================================================================
+
+EOF
+
+wait "$RELAY_PID"

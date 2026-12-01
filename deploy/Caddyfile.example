@@ -1,0 +1,10 @@
+# Copy to /etc/caddy/Caddyfile on your VPS and replace the domain name.
+# Caddy automatically provisions and renews Let's Encrypt TLS certificates.
+# Make sure DNS A-record points to your VPS IP and ports 80/443 are open.
+
+bridge.example.com {
+    reverse_proxy 127.0.0.1:8765 {
+        # Disable response buffering so long-polling requests stay responsive
+        flush_interval -1
+    }
+}
