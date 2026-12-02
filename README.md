@@ -1,6 +1,7 @@
 # http_only-sandbox-bridge
 
-> **仅靠一台带公网 IP 的 VPS，让任何“只开放出站 HTTP/HTTPS 的云端 AI 沙盒”或支持远程 MCP 的客户端，安全、稳定、拿来即用地在你的内网 K8s 容器 / GPU / NPU 算力节点里执行命令与读写文件。**
+> **VPS 单点部署，容器零 `git` 一键接入。**  
+> 仅需一台带公网 IP 的 VPS，让任何“只开放出站 HTTP/HTTPS 的云端 AI 沙盒”或支持远程 MCP 的客户端，安全、稳定、拿来即用地在你的内网 K8s 容器 / GPU / NPU / WSL 环境里执行命令与读写文件。
 
 [English README](./README_EN.md)
 
@@ -8,146 +9,115 @@
 
 ## 1. 背景：为什么需要这个工程？
 
-越来越多强大的云端 AI Agent（如网页版任务模式沙盒）自带代码执行环境，但出于安全隔离，它们的网络出口通常**被严格限制为仅允许出站 HTTP/HTTPS 请求**：
+许多云端 AI Agent 沙盒出于隔离策略，网络出口**仅允许出站 HTTP/HTTPS**：
+- ❌ 无法直连 SSH，也无法访问位于 NAT / 内网后的 K8s Pod、GPU/昇腾 NPU 训练集群或本地 WSL；
+- ❌ 部分云端沙盒不支持挂载自定义远程 MCP，而另一部分 IDE/Agent 又只认标准 MCP。
 
-- ❌ 无法直接发起 SSH 连接进入你的内网服务器或 Kubernetes 集群
-- ❌ 无法访问位于内网 / NAT 之后、没有公网 IP 的 GPU / 昇腾 NPU 算力容器
-- ❌ 许多沙盒无法挂载自定义远程 MCP（而另一些 IDE/Agent 又只支持标准 MCP）
-
-与此同时，你的真实开发环境（K8s Pod、训练集群、公司内网容器）往往藏在集群 NAT 后面，外部无法主动直连，但容器内部**可以主动访问外网的 HTTP/HTTPS 端口**。
-
-**`http_only-sandbox-bridge`** 正是为弥合这道鸿沟而生：只要中间放一台有公网 IP 的普通 VPS，两端分别 `git clone` 后**各运行一个脚本**，只要两边都打印 `[OK]`，任意仅支持 HTTP/HTTPS 出站的云端 AI 沙盒（以及任何支持 **Streamable HTTP MCP** 的客户端）立刻就能在你的目标容器里跑命令、启动后台长任务、拉取实时日志和修改代码。
-
----
-
-## 2. 网络架构与原理
-
-本工程采用 **纯 Python 3 零依赖的 `VPS Relay + 容器 Worker` 长轮询（Long-Polling）架构**：
-
-```text
-┌────────────────────────────┐      REST API 或 POST /mcp (JSON-RPC 2.0)
-│  云端 AI 沙盒 / MCP 客户端   │ ──────────────────────────────────────────┐
-│  (仅支持出站 HTTP/HTTPS)    │        Authorization: Bearer CLIENT_TOKEN ▼
-└────────────────────────────┘                          ┌─────────────────────────────┐
-                                                        │     VPS 公网中转 (Relay)     │
-                                                        │   ./scripts/start_vps.sh    │
-                                                        │  127.0.0.1:8765 + Caddy HTTPS│
-                                                        └─────────────────────────────┘
-                                                                          ▲
-                                                         由内向外 HTTP/HTTPS 长轮询
-                                                            (X-Worker-Token 鉴权)
-                                                                          │
-┌────────────────────────────┐      subprocess / file I/O  ┌──────────────────────────┐
-│  目标容器内 Shell & 算力卡  │ ◀────────────────────────── │  目标容器 Worker Agent    │
-│  (GPU / Ascend NPU / FS)   │                             │ ./scripts/start_container│
-└────────────────────────────┘                             └──────────────────────────┘
-```
-
-### 为什么不直接用 `SSH -R + socat`？
-- **旧方案痛点**：需要在 VPS 上 `apt update && apt install socat`、在容器里装 `openssh-client`、配置 SSH 免密公钥、维护 3 个容易断连的进程。
-- **本方案优势**：全部使用 **Python 3 标准库（零第三方依赖）**。容器主动向 VPS 发起 HTTP/HTTPS 长轮询，断线自动指数退避重连，**不需要 `apt`、不需要 `socat`、不需要 `ssh`、不需要 `pip`**，天然穿透任何仅允许 HTTP/HTTPS 的企业代理或 Cloudflare 橙云。
-- 如果你仍偏好原生 SSH 隧道方案，详见 [deploy/ssh-tunnel-legacy.md](./deploy/ssh-tunnel-legacy.md)。
+**`http_only-sandbox-bridge`** 用 **纯 Python 3 标准库（零第三方依赖）** 提供统一解法：
+- **只有 VPS 需要完整仓库**，容器端不需要 `git`、不需要能连 GitHub、不需要污染业务目录；
+- **全套只有两个核心入口**：VPS 端（`setup_vps.py` / `start_vps.sh`）+ 容器端单文件（`/bootstrap/worker.py`）；
+- **REST API 与 Streamable HTTP MCP（`POST /mcp`）双兼容**，一台 VPS 同时纳管任意多台容器。
 
 ---
 
-## 3. 前提条件与隐含假设（避坑清单）
+## 2. 前置条件与 30 秒选型决策树
 
-| 角色 | 显式 / 隐含前提 | 检查方式 / 备注 |
+### 硬性必要条件（仅 4 条，缺一不可）
+
+| 角色 | 必要条件 | 说明 |
 | :--- | :--- | :--- |
-| **VPS** | 拥有公网 IP（强烈建议配域名 + Caddy 自动 HTTPS） | 见 [deploy/Caddyfile.example](./deploy/Caddyfile.example) |
-| **VPS** | **系统防火墙**放行入口端口 | Ubuntu: `sudo ufw allow <PORT>/tcp`；若走 Caddy 仅需暴露 HTTPS 端口，关掉 `8765` |
-| **VPS** | **云厂商控制台安全组 / 防火墙**放行对应 TCP 入站端口 | 最常见超时原因，务必在云后台确认 Inbound 规则 |
-| **VPS & 容器** | 已安装 **Python 3.8+** | `python3 --version`；无需 `pip`、无需 `apt update` |
-| **目标容器** | 具备**出站访问** VPS 入口端口的能力（HTTP/HTTPS） | `curl -m 5 https://<你的域名>/health` 应返回 `{"status":"ok", ...}`；容器无需公网 IP |
-| **Cloudflare 橙云代理（可选）** | 若通过 Cloudflare 橙云反代，需使用 CF 支持的 HTTPS 端口（`443`/`2053`/`2083`/`2087`/`2096`/`8443`） | 本项目已内置常规浏览器 `User-Agent`，避免被 Cloudflare WAF 拦截 `Python-urllib` 默认 UA 导致 `403` |
-| **云端 AI 沙盒** | 能出站访问 VPS 入口端口 | 少数沙盒仅放行 `80/443`，此时请将 VPS 入口挂在 `443` |
+| **VPS 网络** | 有公网 IP，且**至少 1 个入站 TCP 端口**对公网开放 | 系统防火墙（`ufw`/`firewalld`）与云厂商安全组需同时放行 |
+| **VPS 环境** | Python 3.8+ 且本仓库已放到 VPS 上 | 零第三方库，无需 `pip` / `apt` / `socat` |
+| **容器网络** | 容器能**主动出站**访问 VPS 的 HTTP/HTTPS 端口 | 容器无需公网 IP、无需 SSH、无需 root、无需能连 GitHub |
+| **容器环境** | Python 3.8+ | 连 `git` 都不必装 |
+
+### 可选前置条件 → 自动分流路径
+
+| 你的环境情况 | 推荐执行路径 |
+| :--- | :--- |
+| **有域名 + VPS 80/443 空闲**（最推荐） | 跑 `python3 scripts/setup_vps.py` → 自动给出 3 行 Caddyfile，Caddy 自动签发正规 HTTPS，Relay 仅监听 `127.0.0.1:8765` |
+| **有域名 + 80/443 已被占用**（已有 Caddy/Nginx/derper） | 跑 `python3 scripts/setup_vps.py` → 自动检测冲突，给出不碰 `80/443` 的独立端口追加配置（如配合 Cloudflare 橙云 `2087`/`8443`） |
+| **无域名，只有裸 VPS IP** | `./scripts/start_vps.sh --self-signed-tls --daemon` → 自动用 `openssl` 生成 IP 证书并输出 **SHA-256 指纹**，容器端 `--tls-pin` 强校验防中间人 |
+| **想长期常驻 vs 临时用完即毁** | 临时用直接 `--daemon`（`setsid` 脱离终端，`stop` 秒断）；长期用直接套用 `deploy/sandbox-bridge-relay.service`（`systemd`）+ `.bridge.env` |
 
 ---
 
-## 4. 快速开始（两步拿来即用）
+## 3. 快速开始（两步闭环）
 
-### 第一步：在 VPS 上运行
+### 第一步：在 VPS 上运行体检与配置向导（支持中/英双语）
 ```bash
 git clone https://github.com/winstern1998-commits/http_only-sandbox-bridge.git
 cd http_only-sandbox-bridge
 
-# 推荐：仅监听本机 127.0.0.1，前面套 Caddy/Cloudflare HTTPS（加 --daemon 可后台运行）
-./scripts/start_vps.sh \
-  --host 127.0.0.1 \
-  --port 8765 \
-  --public-url https://bridge.example.com:2087 \
-  --daemon
-
-# 一键停止后台进程：
-./scripts/start_vps.sh stop
+# 交互式体检 + 自动选分支 + 公网可达性验证 + 生成容器命令与 AI 提示词卡片
+python3 scripts/setup_vps.py
 ```
-看到 `[OK] VPS Relay is running and passed local /health check!` 后，终端会自动打印容器启动命令和给云端 AI 沙盒的接入信息。
+> 老手日常启停也可以直接用 `./scripts/start_vps.sh`：
+> ```bash
+> # 配合已有 Caddy/Cloudflare HTTPS（--reuse-tokens 可复用上次 Token，容器免重启）
+> ./scripts/start_vps.sh --host 127.0.0.1 --port 8765 --public-url https://bridge.example.com:2087 --reuse-tokens --daemon
+>
+> # 常用管理命令
+> ./scripts/start_vps.sh status            # 查看存活状态与在线容器列表
+> ./scripts/start_vps.sh prompt --lang zh  # 重新打印给云端 AI 粘贴的提示词卡片（支持 zh / en）
+> ./scripts/start_vps.sh stop              # 立即停止并切断全部外部访问
+> ```
 
-### 第二步：在目标 K8s 容器里运行
+### 第二步：在目标容器里复制一行启动（无需 `git`，不污染项目目录）
+直接复制 VPS 输出的那一行命令在目标容器（K8s Pod / GPU / NPU / WSL）运行即可：
 ```bash
-git clone https://github.com/winstern1998-commits/http_only-sandbox-bridge.git
-cd http_only-sandbox-bridge
-
-./scripts/start_container.sh \
+curl -fsSL "https://bridge.example.com:2087/bootstrap/worker.py" -o /tmp/sandbox_worker.py && \
+python3 /tmp/sandbox_worker.py \
   --relay "https://bridge.example.com:2087" \
   --worker-token "<VPS打印的WORKER_TOKEN>" \
   --scrub-env \
   --daemon
-
-# 一键停止后台进程：
-./scripts/start_container.sh stop
 ```
-脚本会自动预检 VPS 连通性，连接注册后输出 `[OK] Connected to Relay ...`。
+* **给多台容器起短别名（推荐）**：加 `--node-id npu16` / `--node-id cpu2` / `--node-id wsl`，方便 AI 精准调度。
+* **容器端自管**：查状态 `python3 /tmp/sandbox_worker.py --status`；停止 `python3 /tmp/sandbox_worker.py --stop`。
+* **连 `curl` 都没有的极简容器**：直接用 Python 下载：
+  `python3 -c 'import urllib.request; urllib.request.urlretrieve("https://bridge.example.com:2087/bootstrap/worker.py", "/tmp/sandbox_worker.py")'`
 
-### 第三步：验证连通性
-```bash
-python3 scripts/verify_bridge.py \
-  --url https://bridge.example.com:2087 \
-  --client-token <VPS打印的CLIENT_TOKEN>
-```
-
----
-
-## 5. 接入方式：纯 HTTP 沙盒 & 远程 MCP 双兼容
-
-### 方式 A：纯 HTTP/HTTPS 云端 AI 沙盒
-把 `Bridge URL` 和 `Client Token` 发给 AI 沙盒即可。沙盒先请求 `GET /help` 即可获取全部接口和调用示例：
-
-| 方法与路径 | 用途 | 请求示例 / 参数 |
-| :--- | :--- | :--- |
-| `GET /health` | 公开健康检查（仅返回在线节点数，不暴露节点名） | 无需鉴权 |
-| `GET /help` | 自描述 API 文档与调用示例 | 无需鉴权 |
-| `GET /nodes` | 查看已连接容器节点列表与元信息 | — |
-| `POST /exec` | 同步执行短命令（默认 30s，上限 120s） | `{"cmd": "npu-smi info", "cwd": ".", "timeout": 30}` |
-| `POST /jobs` | 异步启动耗时后台任务（元数据落盘持久化 + 50MB 日志上限） | `{"cmd": "python3 train.py", "cwd": "."}` |
-| `GET /jobs` | 列出当前容器所有后台任务 | 可选 `?node_id=...` |
-| `GET /jobs/<id>` | 轮询任务状态并增量拉取日志 | `?offset=0&limit=65536` |
-| `POST /jobs/<id>/kill` | 终止后台任务进程组 | `{"force": false}` |
-| `GET /file` / `PUT /file` | 原子读写文件（支持 `utf-8` / `base64`） | `?path=src/main.py` |
-
-### 方式 B：标准 Streamable HTTP MCP 客户端（`POST /mcp`）
-所有支持远程 Streamable HTTP MCP 的客户端（如 Cursor、Claude 等）可直接接入：
-- **URL**：`https://bridge.example.com:2087/mcp`
-- **Header**：`Authorization: Bearer <CLIENT_TOKEN>`
-- **暴露的 MCP Tools**：`list_nodes`、`exec_command`、`start_job`、`poll_job`、`kill_job`、`read_file`、`write_file`
+### 第三步：把提示词卡片贴进任意云端 AI 沙盒
+直接复制 `setup_vps.py` 或 `./scripts/start_vps.sh prompt --lang zh` 输出的提示词卡片，填上目标项目目录和需求发给云端 AI 即可开干；支持远程 MCP 的客户端直接填 `POST <Bridge URL>/mcp` + `Authorization: Bearer <CLIENT_TOKEN>`。
 
 ---
 
-## 6. 安全设计（Security Model）
+## 4. HTTP REST & MCP API 速查
 
-1. **双 Token 分离 + TTL 自动过期**：`WORKER_TOKEN` 与 `CLIENT_TOKEN` 独立校验（`hmac.compare_digest`），`CLIENT_TOKEN` 默认 7 天自动过期（`--ttl 604800`）。
-2. **401 限频防扫描**：同一 IP 1 分钟内认证失败达 15 次（可配 `--rate-limit`）自动临时返回 `429` 并静音日志；监听 `127.0.0.1` 时自动启用 `--trust-proxy` 读取 `CF-Connecting-IP` / `X-Forwarded-For`。
-3. **最小信息暴露**：未鉴权的 `/health` 仅返回在线节点数量，不泄露真实 Pod 名称。
-4. **容器侧防护**：默认不做路径限制（以 `$HOME` 或 `/` 兜底，方便 Agent 访问目标项目任意目录；如需锁定单目录可显式传 `--workdir <dir> --strict-workdir`）；支持 `--scrub-env` 剔除子进程中无关敏感环境变量（`*_TOKEN`、`*_SECRET`、`AWS_*`、`GITHUB_*`、`HF_*`、`KUBERNETES_*` 等）；异步任务日志默认上限 50MB 防爆盘。
-5. **全量审计日志 + 用完即停**：VPS 端记录 JSONL 审计日志（`relay_audit.jsonl`，不含 Token 明文）；执行 `./scripts/start_vps.sh stop` 即可瞬间切断通道。
+除 `/health`、`/help`、`/bootstrap/worker.py` 外，均需携带 `Authorization: Bearer <CLIENT_TOKEN>`。
+
+| 接口 | 用途 |
+| :--- | :--- |
+| `GET /health` | 公开健康检查（仅返回在线节点数 `online_node_count`，不暴露节点名） |
+| `GET /help` | 自描述 API 文档与 `curl` 示例（供 AI 沙盒自动发现） |
+| `GET /bootstrap/worker.py` | 下发单文件零依赖 Worker 脚本（容器免 `git` 启动） |
+| `GET /nodes` | 列出所有已连接容器节点、环境类型（K8s/WSL/Docker）及自动探测到的 GPU/NPU 算力卡 |
+| `POST /exec` | 同步执行短命令（`{cmd, cwd?, timeout?, env?, node_id?}`） |
+| `POST /jobs` / `GET /jobs/<id>` / `POST /jobs/<id>/kill` | 异步耗时任务、元数据持久化、增量日志轮询（单日志上限 50 MB）与进程组终止 |
+| `GET /file` / `PUT /file` | 原子读写文件（支持 `utf-8` / `base64`） |
+| `POST /mcp` | 标准 Streamable HTTP MCP（JSON-RPC 2.0：`list_nodes`、`exec_command`、`start_job`、`poll_job`、`kill_job`、`read_file`、`write_file`） |
 
 ---
 
-## 7. 运行自动化测试
+## 5. 安全设计（Security Model）
+
+1. **双 Token 分离 + 7 天自动过期**：`WORKER_TOKEN` 与 `CLIENT_TOKEN` 独立校验（`hmac.compare_digest`），`CLIENT_TOKEN` 默认 7 天过期（`--ttl 604800`），凭据以 `chmod 600` 保存在 `.bridge.env`。
+2. **401 限频防公网扫描**：单 IP 每分钟认证失败 15 次自动临时 `429` 封禁并静音日志；绑定 `127.0.0.1` 时自动开启 `--trust-proxy` 识别真实来源 IP。
+3. **无域名防中间人**：纯 IP 场景使用 `--self-signed-tls` + 容器端 `--tls-pin <SHA256>` 证书指纹强校验。
+4. **容器侧按需防护**：默认不做路径限制（`$HOME` 或 `/` 兜底，如需锁单目录可显式传 `--workdir <dir> --strict-workdir`）；支持 `--scrub-env` 剔除子进程敏感环境变量；单任务日志默认上限 50 MB 防爆盘。
+5. **全量审计 + 一键熔断**：VPS 记录 JSONL 审计日志（`relay_audit.jsonl`，不记录 Token 明文）；随时 `./scripts/start_vps.sh stop` 立即切断访问。
+
+---
+
+## 6. 单元测试与环境诊断
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 scripts/setup_vps.py --doctor          # 非交互环境体检
+python3 -m unittest discover -s tests -v       # 运行全套端到端自动化测试
 ```
+
+> 备选方案：若偏好原生 SSH 反向隧道 + `socat`，见 [deploy/ssh-tunnel-legacy.md](./deploy/ssh-tunnel-legacy.md)。
 
 ## License
 

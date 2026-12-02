@@ -2,9 +2,11 @@ __pycache__/
 *.py[cod]
 *.log
 *.jsonl
+*.pid
+.*.pid
+.bridge.env
+.tls/
 .env
 .venv/
 venv/
 .DS_Store
-*.pid
-.*.pid

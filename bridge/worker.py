@@ -1,23 +1,37 @@
 #!/usr/bin/env python3
 """
-Container-side zero-dependency Worker Agent (v0.2.0).
+Standalone, zero-dependency Container Worker for http_only-sandbox-bridge (v0.3.0).
 
-Connects OUTBOUND to the VPS Relay over plain HTTP/HTTPS using long-polling:
-    - No public IP or inbound port needed on the container
-    - No SSH client, SSH keys, or socat needed
-    - Pure Python 3 standard library (no pip install needed)
-    - Persistent job metadata + log size cap + optional --scrub-env
+This file is 100% self-contained (Python 3.8+ standard library only, zero local imports).
+It can be downloaded directly from your VPS Relay via:
+    curl -fsSL <RELAY_URL>/bootstrap/worker.py -o /tmp/sandbox_worker.py
+
+Usage:
+    # Start in background (detached via setsid)
+    python3 /tmp/sandbox_worker.py \\
+      --relay https://bridge.example.com \\
+      --worker-token <WORKER_TOKEN> \\
+      --scrub-env --daemon
+
+    # Check status & print node info
+    python3 /tmp/sandbox_worker.py --status
+
+    # Stop background worker
+    python3 /tmp/sandbox_worker.py --stop
 """
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import platform
+import shutil
 import signal
 import socket
 import ssl
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,10 +42,17 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
-from bridge.common import MAX_EXEC_OUTPUT_BYTES, USER_AGENT, audit_log, log
+__version__ = "0.3.0"
 
+USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+)
+MAX_EXEC_OUTPUT_BYTES = 512 * 1024  # 512 KB per stream
+DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024  # 50 MB per async job
 DEFAULT_SHELL = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
-DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024  # 50 MB per job
+DEFAULT_PID_FILE = "/tmp/sandbox_worker.pid"
+DEFAULT_LOG_FILE = "/tmp/sandbox_worker.log"
 
 SENSITIVE_ENV_PREFIXES = (
     "AWS_",
@@ -59,6 +80,29 @@ SENSITIVE_ENV_SUFFIXES = (
 )
 
 
+def now_iso() -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+
+def log(level: str, message: str) -> None:
+    print(f"[{now_iso()}] [{level}] {message}", flush=True)
+
+
+def audit_log(path: Optional[str], event: Dict[str, Any]) -> None:
+    if not path:
+        return
+    record = {"ts": time.time(), "time": now_iso(), **event}
+    try:
+        with open(path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        print(
+            f"[{now_iso()}] [WARN] Failed to write audit log: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def build_subprocess_env(
     scrub_env: bool, extra_env: Optional[Dict[str, str]] = None
 ) -> Dict[str, str]:
@@ -73,6 +117,83 @@ def build_subprocess_env(
     if extra_env:
         env.update({str(k): str(v) for k, v in extra_env.items()})
     return env
+
+
+def detect_environment() -> Dict[str, Any]:
+    """Best-effort detection of runtime environment (K8s/WSL/Docker) and GPU/NPU."""
+    env_type = "linux"
+    if os.environ.get("KUBERNETES_SERVICE_HOST"):
+        env_type = "kubernetes"
+    elif Path("/proc/version").exists():
+        try:
+            pv = Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
+            if "microsoft" in pv or "wsl" in pv:
+                env_type = "wsl"
+            elif Path("/.dockerenv").exists():
+                env_type = "docker"
+        except OSError:
+            pass
+
+    accelerators: Dict[str, Any] = {}
+    if shutil.which("nvidia-smi"):
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            ).decode("utf-8", errors="ignore")
+            gpus = [line.strip() for line in out.splitlines() if line.strip()]
+            if gpus:
+                accelerators["gpu_count"] = len(gpus)
+                accelerators["gpu_model"] = gpus[0]
+        except Exception:
+            pass
+    if shutil.which("npu-smi"):
+        try:
+            out = subprocess.check_output(
+                ["npu-smi", "info", "-l"],
+                stderr=subprocess.DEVNULL,
+                timeout=3,
+            ).decode("utf-8", errors="ignore")
+            for line in out.splitlines():
+                if "Total Count" in line and ":" in line:
+                    accelerators["npu_count"] = int(line.split(":", 1)[1].strip())
+                    break
+        except Exception:
+            pass
+
+    info: Dict[str, Any] = {"env_type": env_type}
+    if accelerators:
+        info["accelerators"] = accelerators
+    return info
+
+
+def normalize_fingerprint(fp: str) -> str:
+    return fp.strip().lower().replace(":", "").replace(" ", "")
+
+
+def verify_tls_pin(relay_url: str, expected_pin: str, timeout: float = 8.0) -> None:
+    """Verify the server's leaf certificate SHA-256 fingerprint (Certificate Pinning)."""
+    parsed = urllib.parse.urlparse(relay_url)
+    if parsed.scheme != "https":
+        raise RuntimeError("--tls-pin can only be used with an https:// relay URL")
+    host = parsed.hostname
+    port = parsed.port or 443
+    if not host:
+        raise RuntimeError(f"Invalid relay URL: {relay_url}")
+
+    ctx = ssl._create_unverified_context()
+    with socket.create_connection((host, port), timeout=timeout) as sock:
+        with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+            der = ssock.getpeercert(binary_form=True)
+            if not der:
+                raise RuntimeError("Server did not present a TLS certificate")
+            actual = hashlib.sha256(der).hexdigest().lower()
+            expected = normalize_fingerprint(expected_pin)
+            if actual != expected:
+                raise RuntimeError(
+                    f"TLS certificate fingerprint mismatch! expected={expected} actual={actual}"
+                )
 
 
 class JobManager:
@@ -176,7 +297,9 @@ class JobManager:
                     if not truncated:
                         remaining = self.max_log_bytes - written
                         if remaining <= 0:
-                            log_fh.write(b"\n[TRUNCATED: job log exceeded max_log_bytes]\n")
+                            log_fh.write(
+                                b"\n[TRUNCATED: job log exceeded max_log_bytes]\n"
+                            )
                             log_fh.flush()
                             truncated = True
                         elif len(chunk) <= remaining:
@@ -185,7 +308,9 @@ class JobManager:
                             written += len(chunk)
                         else:
                             log_fh.write(chunk[:remaining])
-                            log_fh.write(b"\n[TRUNCATED: job log exceeded max_log_bytes]\n")
+                            log_fh.write(
+                                b"\n[TRUNCATED: job log exceeded max_log_bytes]\n"
+                            )
                             log_fh.flush()
                             written += remaining
                             truncated = True
@@ -361,8 +486,12 @@ class TaskExecutor:
             duration = round(time.time() - t0, 3)
             return 200, {
                 "exit_code": res.returncode,
-                "stdout": res.stdout[:MAX_EXEC_OUTPUT_BYTES].decode("utf-8", errors="replace"),
-                "stderr": res.stderr[:MAX_EXEC_OUTPUT_BYTES].decode("utf-8", errors="replace"),
+                "stdout": res.stdout[:MAX_EXEC_OUTPUT_BYTES].decode(
+                    "utf-8", errors="replace"
+                ),
+                "stderr": res.stderr[:MAX_EXEC_OUTPUT_BYTES].decode(
+                    "utf-8", errors="replace"
+                ),
                 "stdout_truncated": len(res.stdout) > MAX_EXEC_OUTPUT_BYTES,
                 "stderr_truncated": len(res.stderr) > MAX_EXEC_OUTPUT_BYTES,
                 "timed_out": False,
@@ -374,8 +503,12 @@ class TaskExecutor:
             err_b = (exc.stderr or b"")[:MAX_EXEC_OUTPUT_BYTES]
             return 200, {
                 "exit_code": None,
-                "stdout": out.decode("utf-8", errors="replace") if isinstance(out, bytes) else out,
-                "stderr": err_b.decode("utf-8", errors="replace") if isinstance(err_b, bytes) else err_b,
+                "stdout": out.decode("utf-8", errors="replace")
+                if isinstance(out, bytes)
+                else out,
+                "stderr": err_b.decode("utf-8", errors="replace")
+                if isinstance(err_b, bytes)
+                else err_b,
                 "timed_out": True,
                 "duration_sec": duration,
             }
@@ -483,16 +616,19 @@ class WorkerClient:
         executor: TaskExecutor,
         poll_wait: int = 25,
         insecure_tls: bool = False,
+        tls_pin: str = "",
     ) -> None:
         self.relay_url = relay_url.rstrip("/")
         self.worker_token = worker_token
         self.node_id = node_id
         self.executor = executor
         self.poll_wait = poll_wait
+        self.tls_pin = tls_pin.strip()
         self._stop = threading.Event()
         self._ssl_ctx = None
-        if insecure_tls:
+        if insecure_tls or self.tls_pin:
             self._ssl_ctx = ssl._create_unverified_context()
+        self._env_meta = detect_environment()
 
     def _http_json(
         self,
@@ -520,6 +656,8 @@ class WorkerClient:
             return status, json.loads(raw.decode("utf-8"))
 
     def register(self) -> Dict[str, Any]:
+        if self.tls_pin:
+            verify_tls_pin(self.relay_url, self.tls_pin)
         meta = {
             "hostname": socket.gethostname(),
             "platform": platform.platform(),
@@ -527,6 +665,8 @@ class WorkerClient:
             "default_cwd": str(self.executor.workdir),
             "strict_workdir": self.executor.strict_workdir,
             "scrub_env": self.executor.scrub_env,
+            "worker_version": __version__,
+            **self._env_meta,
         }
         status, resp = self._http_json(
             "POST",
@@ -568,7 +708,7 @@ class WorkerClient:
                         "OK",
                         f"Connected to Relay ({self.relay_url}) as node '{self.node_id}' "
                         f"[default_cwd={self.executor.workdir}, strict={self.executor.strict_workdir}, "
-                        f"scrub_env={self.executor.scrub_env}]",
+                        f"scrub_env={self.executor.scrub_env}, env={self._env_meta.get('env_type')}]",
                     )
                     connected = True
                     backoff = 1.0
@@ -591,6 +731,9 @@ class WorkerClient:
                 if exc.code == 401:
                     log("ERROR", "Authentication failed: check --worker-token")
                     time.sleep(min(backoff, 10.0))
+                elif exc.code == 403:
+                    log("ERROR", "403 Forbidden: check Cloudflare WAF or proxy rules")
+                    time.sleep(min(backoff, 10.0))
                 else:
                     time.sleep(backoff)
                 backoff = min(backoff * 2.0, 15.0)
@@ -604,15 +747,204 @@ class WorkerClient:
         self._stop.set()
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(
-        description="Container-side zero-dependency Worker for http_only-sandbox-bridge"
-    )
-    parser.add_argument(
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def handle_stop(pid_file: str) -> int:
+    pf = Path(pid_file)
+    if not pf.exists():
+        print(f"[INFO] No running worker PID file ({pid_file}).")
+        return 0
+    try:
+        pid = int(pf.read_text(encoding="utf-8").strip())
+    except ValueError:
+        pf.unlink(missing_ok=True)
+        print("[INFO] Removed invalid PID file.")
+        return 0
+    if _pid_alive(pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+            time.sleep(0.5)
+            if _pid_alive(pid):
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        print(f"[OK] Stopped Container Worker (PID {pid}).")
+    else:
+        print(f"[INFO] Stale PID file found (PID {pid} not running).")
+    pf.unlink(missing_ok=True)
+    return 0
+
+
+def handle_status(pid_file: str, log_file: str) -> int:
+    pf = Path(pid_file)
+    if not pf.exists():
+        print(f"[STOPPED] No worker PID file ({pid_file}).")
+        return 1
+    try:
+        pid = int(pf.read_text(encoding="utf-8").strip())
+    except ValueError:
+        print(f"[STOPPED] Invalid PID file ({pid_file}).")
+        return 1
+    if not _pid_alive(pid):
+        print(f"[STOPPED] Worker PID {pid} is no longer running.")
+        return 1
+    print(f"[RUNNING] Container Worker PID {pid} (log: {log_file})")
+    lf = Path(log_file)
+    if lf.exists():
+        lines = lf.read_text(encoding="utf-8", errors="replace").splitlines()
+        print("\n".join(lines[:25]))
+    return 0
+
+
+def precheck_relay(relay_url: str, insecure_tls: bool, tls_pin: str) -> None:
+    if tls_pin:
+        try:
+            verify_tls_pin(relay_url, tls_pin)
+            print(f"[OK] Verified TLS certificate SHA-256 pin.")
+        except Exception as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            sys.exit(1)
+
+    url = relay_url.rstrip("/") + "/health"
+    ctx = ssl._create_unverified_context() if (insecure_tls or tls_pin) else None
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+            if resp.status != 200:
+                raise RuntimeError(f"Unexpected status {resp.status}")
+    except urllib.error.HTTPError as exc:
+        print(f"[ERROR] Relay health check failed ({url}): HTTP {exc.code} {exc.reason}", file=sys.stderr)
+        if exc.code == 502:
+            print("[HINT] 502 Bad Gateway: Caddy/Nginx is up, but VPS Relay is not running on the backend port.", file=sys.stderr)
+        elif exc.code == 403:
+            print("[HINT] 403 Forbidden: Blocked by Cloudflare WAF or proxy.", file=sys.stderr)
+        sys.exit(1)
+    except ssl.SSLError as exc:
+        print(f"[ERROR] TLS verification failed for {url}: {exc}", file=sys.stderr)
+        print("[HINT] If VPS uses a self-signed certificate, pass --tls-pin <SHA256> (recommended) or --insecure-tls.", file=sys.stderr)
+        sys.exit(1)
+    except Exception as exc:
+        print(f"[ERROR] Cannot reach VPS Relay at {url}: {exc}", file=sys.stderr)
+        print("[HINT] Check: (1) VPS Relay is running, (2) VPS firewall & cloud security group allow the port, (3) container has outbound access.", file=sys.stderr)
+        sys.exit(1)
+
+
+def launch_daemon(args: argparse.Namespace) -> int:
+    precheck_relay(args.relay, args.insecure_tls, args.tls_pin)
+
+    pf = Path(args.pid_file)
+    if pf.exists():
+        try:
+            old_pid = int(pf.read_text(encoding="utf-8").strip())
+            if _pid_alive(old_pid):
+                print(
+                    f"[ERROR] Worker is already running (PID {old_pid}). Run with --stop first.",
+                    file=sys.stderr,
+                )
+                return 1
+        except ValueError:
+            pass
+
+    lf = Path(args.log_file)
+    lf.parent.mkdir(parents=True, exist_ok=True)
+    lf.write_text("", encoding="utf-8")
+
+    # Build child command without --daemon
+    script_path = os.path.abspath(__file__)
+    cmd = [
+        sys.executable,
+        script_path,
         "--relay",
-        default=os.environ.get("RELAY_URL", ""),
-        help="VPS Relay URL, e.g. https://bridge.example.com or http://1.2.3.4:8765",
+        args.relay,
+        "--worker-token",
+        args.worker_token,
+        "--node-id",
+        args.node_id,
+        "--workdir",
+        args.workdir,
+        "--max-log-mb",
+        str(args.max_log_mb),
+        "--log-dir",
+        args.log_dir,
+    ]
+    if args.strict_workdir:
+        cmd.append("--strict-workdir")
+    if args.scrub_env:
+        cmd.append("--scrub-env")
+    if args.insecure_tls:
+        cmd.append("--insecure-tls")
+    if args.tls_pin:
+        cmd.extend(["--tls-pin", args.tls_pin])
+    if args.audit_log:
+        cmd.extend(["--audit-log", args.audit_log])
+
+    with open(lf, "ab") as log_fh, open(os.devnull, "rb") as devnull:
+        proc = subprocess.Popen(
+            cmd,
+            stdin=devnull,
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,  # Equivalent to setsid
+        )
+
+    pf.write_text(f"{proc.pid}\n", encoding="utf-8")
+
+    connected_line = ""
+    for _ in range(32):
+        if not _pid_alive(proc.pid):
+            break
+        try:
+            text = lf.read_text(encoding="utf-8", errors="replace")
+            for line in text.splitlines():
+                if "[OK] Connected to Relay" in line:
+                    connected_line = line
+                    break
+        except OSError:
+            pass
+        if connected_line:
+            break
+        time.sleep(0.25)
+
+    if not connected_line:
+        print("[ERROR] Worker failed to connect within 8s. Recent log:", file=sys.stderr)
+        if lf.exists():
+            print(lf.read_text(encoding="utf-8", errors="replace")[-2000:], file=sys.stderr)
+        handle_stop(args.pid_file)
+        return 1
+
+    banner = (
+        "\n========================================================================\n"
+        "[OK] Container Worker is running and connected to Relay!\n"
+        "========================================================================\n"
+        f"{connected_line}\n\n"
+        f"Node ID:   {args.node_id}\n"
+        f"Relay URL: {args.relay}\n"
+        f"Mode:      DAEMON (PID {proc.pid}, log: {args.log_file})\n"
+        f"Status:    python3 {script_path} --status\n"
+        f"Stop:      python3 {script_path} --stop\n\n"
+        "Tip for Cloud AI Sandbox (specify node_id when multiple nodes are online):\n"
+        f"  Bridge URL: {args.relay}\n"
+        f"  Target Node (node_id): {args.node_id}\n"
+        "========================================================================\n"
     )
+    print(banner, end="", flush=True)
+    with open(lf, "a", encoding="utf-8") as log_fh:
+        log_fh.write(banner)
+    return 0
+
+
+def main() -> None:
+    default_cwd = os.environ.get("BRIDGE_WORKDIR") or os.path.expanduser("~") or "/"
+    parser = argparse.ArgumentParser(
+        description="Standalone Container Worker for http_only-sandbox-bridge"
+    )
+    parser.add_argument("--relay", default=os.environ.get("RELAY_URL", ""), help="VPS Relay URL")
     parser.add_argument(
         "--worker-token",
         default=os.environ.get("WORKER_TOKEN", ""),
@@ -621,9 +953,8 @@ def main() -> None:
     parser.add_argument(
         "--node-id",
         default=os.environ.get("NODE_ID", socket.gethostname()),
-        help="Unique identifier for this container node",
+        help="Short identifier for this node (e.g. npu16, cpu2, wsl)",
     )
-    default_cwd = os.environ.get("BRIDGE_WORKDIR") or os.path.expanduser("~") or "/"
     parser.add_argument(
         "--workdir",
         default=default_cwd,
@@ -637,7 +968,7 @@ def main() -> None:
     parser.add_argument(
         "--scrub-env",
         action="store_true",
-        help="Strip common secret env vars (*_TOKEN, *_SECRET, AWS_*, GITHUB_*, HF_*, KUBERNETES_*) from child processes",
+        help="Strip common secret env vars from child processes",
     )
     parser.add_argument(
         "--max-log-mb",
@@ -655,17 +986,40 @@ def main() -> None:
         help="Optional JSONL path to log executed actions locally",
     )
     parser.add_argument(
+        "--tls-pin",
+        default=os.environ.get("RELAY_TLS_PIN", ""),
+        help="Expected SHA-256 fingerprint of VPS self-signed TLS certificate",
+    )
+    parser.add_argument(
         "--insecure-tls",
         action="store_true",
-        help="Skip TLS certificate verification (for self-signed certs only)",
+        help="Skip TLS certificate verification (use --tls-pin instead when possible)",
     )
+    parser.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Run detached in background (setsid) and write PID/log files",
+    )
+    parser.add_argument("--status", action="store_true", help="Check daemon worker status")
+    parser.add_argument("--stop", action="store_true", help="Stop daemon worker")
+    parser.add_argument("--pid-file", default=os.environ.get("WORKER_PID_FILE", DEFAULT_PID_FILE))
+    parser.add_argument("--log-file", default=os.environ.get("WORKER_LOG_FILE", DEFAULT_LOG_FILE))
     args = parser.parse_args()
+
+    if args.stop:
+        sys.exit(handle_stop(args.pid_file))
+    if args.status:
+        sys.exit(handle_status(args.pid_file, args.log_file))
 
     if not args.relay:
         parser.error("--relay (or RELAY_URL) is required")
     if not args.worker_token:
         parser.error("--worker-token (or WORKER_TOKEN) is required")
 
+    if args.daemon:
+        sys.exit(launch_daemon(args))
+
+    precheck_relay(args.relay, args.insecure_tls, args.tls_pin)
     executor = TaskExecutor(
         workdir=Path(args.workdir),
         strict_workdir=args.strict_workdir,
@@ -680,6 +1034,7 @@ def main() -> None:
         node_id=args.node_id,
         executor=executor,
         insecure_tls=args.insecure_tls,
+        tls_pin=args.tls_pin,
     )
     try:
         client.run_forever()

@@ -1,0 +1,19 @@
+# Systemd unit template for running http_only-sandbox-bridge VPS Relay as a persistent service.
+# Recommended: run `python3 scripts/setup_vps.py` to generate this file with your exact paths,
+# or copy manually to /etc/systemd/system/sandbox-bridge-relay.service and adjust WorkingDirectory.
+
+[Unit]
+Description=http_only-sandbox-bridge VPS Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/http_only-sandbox-bridge
+EnvironmentFile=/opt/http_only-sandbox-bridge/.bridge.env
+ExecStart=/usr/bin/python3 -m bridge.relay --host ${RELAY_HOST} --port ${RELAY_PORT} --client-token ${CLIENT_TOKEN} --worker-token ${WORKER_TOKEN} --client-token-ttl ${CLIENT_TOKEN_TTL} --audit-log ${RELAY_AUDIT_LOG} --trust-proxy
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

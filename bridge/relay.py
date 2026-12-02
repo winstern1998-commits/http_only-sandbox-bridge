@@ -21,6 +21,7 @@ import time
 import urllib.parse
 import uuid
 from collections import deque
+from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
@@ -628,6 +629,7 @@ class RelayHandler(BaseHTTPRequestHandler):
                         "GET /file": "Read file: ?path=...&encoding=utf-8|base64&offset=0&limit=262144&node_id=...",
                         "PUT /file": "Write file atomically: {path, content, encoding?, mkdir?, node_id?}",
                         "POST /mcp": "Streamable HTTP MCP endpoint (JSON-RPC 2.0: initialize, tools/list, tools/call)",
+                        "GET /bootstrap/worker.py": "Download standalone zero-dependency container worker script",
                     },
                     "examples": {
                         "exec": 'curl -sS -X POST "$BASE/exec" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d \'{"cmd":"pwd && ls -la"}\'',
@@ -635,6 +637,20 @@ class RelayHandler(BaseHTTPRequestHandler):
                     },
                 },
             )
+            return
+
+        if path == "/bootstrap/worker.py":
+            worker_path = Path(__file__).resolve().with_name("worker.py")
+            if not worker_path.is_file():
+                self._send_json(500, {"error": "worker.py not found on relay"})
+                return
+            raw = worker_path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/x-python; charset=utf-8")
+            self.send_header("Content-Disposition", 'inline; filename="sandbox_worker.py"')
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
             return
 
         if path == "/_internal/worker/poll":

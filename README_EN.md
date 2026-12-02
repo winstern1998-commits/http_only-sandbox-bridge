@@ -1,44 +1,60 @@
 # http_only-sandbox-bridge
 
-> **Turn any VPS with a public IP into a zero-dependency HTTP/HTTPS + Streamable HTTP MCP bridge so HTTP-only cloud AI sandboxes and MCP clients can safely execute commands, long-lived jobs, and file operations inside private Kubernetes / GPU / NPU containers.**
+> **Deploy once on your VPS. Connect any container in one line—no `git`, no GitHub access, no SSH, zero pip dependencies.**  
+> Turn any VPS with a public IP into a secure HTTP/HTTPS + Streamable HTTP MCP bridge for HTTP-only cloud AI sandboxes and remote MCP clients.
 
 [中文文档](./README.md)
 
-## What's New in v0.2.0
+## Prerequisites & Decision Tree
 
-- **Streamable HTTP MCP (`POST /mcp`)**: Standard JSON-RPC 2.0 MCP endpoint (`initialize`, `tools/list`, `tools/call`) exposing `list_nodes`, `exec_command`, `start_job`, `poll_job`, `kill_job`, `read_file`, and `write_file`.
-- **Per-IP 401 Rate Limiting**: Automatic temporary `429` ban after repeated failed auth attempts (`--rate-limit`, with `--trust-proxy` for Caddy/Cloudflare).
-- **Persistent Async Jobs & Log Cap**: Job metadata persists in `<log_dir>/<job_id>.json` across restarts; per-job logs cap at 50 MB (`--max-log-mb`) to protect disk space.
-- **Daemon Mode (`--daemon` / `stop`)**: Both `start_vps.sh` and `start_container.sh` support background execution with PID management.
-- **Optional Secret Scrubbing (`--scrub-env`)**: Strips common secret env vars (`*_TOKEN`, `*_SECRET`, `AWS_*`, `GITHUB_*`, `HF_*`, `KUBERNETES_*`) from child processes.
+### Hard Prerequisites (Minimum Required)
+- **VPS**: Public IP + at least 1 open inbound TCP port (both OS firewall and cloud security group), Python 3.8+, and this repo on the VPS.
+- **Target Container**: Python 3.8+ and outbound HTTP/HTTPS access to the VPS port. No public IP, no SSH, no `git`, no GitHub access required.
+
+### Choose Your Path
+- **Have a domain (free 80/443)** → Run `python3 scripts/setup_vps.py --lang en` for 3-line Caddy auto-HTTPS.
+- **Have a domain (80/443 already in use)** → `setup_vps.py` detects existing proxies and prints a non-conflicting reverse-proxy snippet (e.g., Cloudflare Proxied port `2087`/`8443`).
+- **No domain (pure IP)** → `./scripts/start_vps.sh --self-signed-tls --daemon` generates a self-signed cert + SHA-256 fingerprint for `--tls-pin` MITM protection.
 
 ## Quick Start
 
-### 1. Start the Relay on your VPS
+### 1. Setup on VPS
 ```bash
 git clone https://github.com/winstern1998-commits/http_only-sandbox-bridge.git
 cd http_only-sandbox-bridge
-./scripts/start_vps.sh --host 127.0.0.1 --port 8765 --public-url https://bridge.example.com:2087 --daemon
+python3 scripts/setup_vps.py --lang en
+```
+Daily management:
+```bash
+./scripts/start_vps.sh status            # Check daemon & online nodes
+./scripts/start_vps.sh prompt --lang en  # Print copy-paste AI prompt card (zh or en)
+./scripts/start_vps.sh stop              # Stop relay & revoke access immediately
 ```
 
-### 2. Start the Worker inside your target container
+### 2. Connect Any Target Container (No `git` Needed)
+Copy the one-liner printed by your VPS:
 ```bash
-git clone https://github.com/winstern1998-commits/http_only-sandbox-bridge.git
-cd http_only-sandbox-bridge
-./scripts/start_container.sh \
+curl -fsSL "https://bridge.example.com:2087/bootstrap/worker.py" -o /tmp/sandbox_worker.py && \
+python3 /tmp/sandbox_worker.py \
   --relay "https://bridge.example.com:2087" \
   --worker-token "<WORKER_TOKEN>" \
   --scrub-env \
   --daemon
 ```
+Container self-management:
+```bash
+python3 /tmp/sandbox_worker.py --status
+python3 /tmp/sandbox_worker.py --stop
+```
 
-### 3. Connect
-- **HTTP-only Cloud AI Sandbox**: Pass the Bridge URL and `CLIENT_TOKEN` (`GET /help` returns full REST usage & examples).
-- **Remote MCP Client**: Point to `POST https://bridge.example.com:2087/mcp` with `Authorization: Bearer <CLIENT_TOKEN>`.
+### 3. Paste the Prompt Card into Any Cloud AI Sandbox (or Connect MCP)
+- **HTTP-only Cloud Sandbox**: Paste the output of `./scripts/start_vps.sh prompt --lang en`.
+- **Remote MCP Client**: Connect to `POST <Bridge URL>/mcp` with `Authorization: Bearer <CLIENT_TOKEN>`.
 
-## Tests
+## Tests & Diagnostics
 
 ```bash
+python3 scripts/setup_vps.py --doctor
 python3 -m unittest discover -s tests -v
 ```
 

@@ -226,5 +226,13 @@ class BridgeE2ETest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(res["exit_code"], 0)
 
+    def test_bootstrap_worker_download(self) -> None:
+        req = urllib.request.Request(f"{self.base_url}/bootstrap/worker.py")
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            body = resp.read().decode("utf-8")
+        self.assertIn("Standalone, zero-dependency Container Worker", body)
+        self.assertNotIn("from bridge.", body)
+
 if __name__ == "__main__":
     unittest.main()
