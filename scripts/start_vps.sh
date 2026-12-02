@@ -173,7 +173,22 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-cat <<EOF
+if [[ "$DAEMON" -eq 1 ]]; then
+  MODE_LINES=$(cat <<EOF
+Mode: DAEMON (PID ${RELAY_PID}, log: ${LOG_FILE})
+Stop: ./scripts/start_vps.sh stop
+========================================================================
+EOF
+)
+else
+  MODE_LINES=$(cat <<EOF
+Press Ctrl+C to stop the relay and revoke access immediately.
+========================================================================
+EOF
+)
+fi
+
+BANNER=$(cat <<EOF
 
 ========================================================================
 [OK] VPS Relay is running and passed local /health check!
@@ -181,10 +196,10 @@ cat <<EOF
 
 1. Run this command inside your target container:
 
-   ./scripts/start_container.sh \\
-     --relay "${PUBLIC_URL}" \\
-     --worker-token "${WORKER_TOKEN}" \\
-     --scrub-env \\
+   ./scripts/start_container.sh \
+     --relay "${PUBLIC_URL}" \
+     --worker-token "${WORKER_TOKEN}" \
+     --scrub-env \
      --daemon
 
 2. Once the container prints [OK], send this to your HTTP-only Cloud AI Sandbox:
@@ -195,15 +210,16 @@ cat <<EOF
    (Read GET ${PUBLIC_URL}/help for full REST & MCP API usage)
 
 Audit log: ${AUDIT_LOG}
+${MODE_LINES}
 EOF
+)
 
+printf '%s
+' "$BANNER"
 if [[ "$DAEMON" -eq 1 ]]; then
-  echo "Mode: DAEMON (PID ${RELAY_PID}, log: ${LOG_FILE})"
-  echo "Stop: ./scripts/start_vps.sh stop"
-  echo "========================================================================"
+  printf '%s
+' "$BANNER" >> "$LOG_FILE"
   exit 0
 else
-  echo "Press Ctrl+C to stop the relay and revoke access immediately."
-  echo "========================================================================"
   wait "$RELAY_PID"
 fi

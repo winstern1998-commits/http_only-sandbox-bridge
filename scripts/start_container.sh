@@ -133,9 +133,29 @@ if [[ "$DAEMON" -eq 1 ]]; then
   done
 
   if [[ "$CONNECTED" -eq 1 ]]; then
-    grep "\[OK\] Connected to Relay" "$LOG_FILE" | head -n 1
-    echo "[OK] Container Worker running in DAEMON mode (PID ${WORKER_PID}, log: ${LOG_FILE})"
-    echo "Stop: ./scripts/start_container.sh stop"
+    CONN_LINE="$(grep "\[OK\] Connected to Relay" "$LOG_FILE" | head -n 1)"
+    BANNER=$(cat <<EOF
+
+========================================================================
+[OK] Container Worker is running and connected to Relay!
+========================================================================
+${CONN_LINE}
+
+Node ID:   ${NODE_ID}
+Relay URL: ${RELAY_URL}
+Mode:      DAEMON (PID ${WORKER_PID}, log: ${LOG_FILE})
+Stop:      ./scripts/start_container.sh stop
+
+Tip for Cloud AI Sandbox (specify node_id when multiple nodes are online):
+  Bridge URL: ${RELAY_URL}
+  Target Node (node_id): ${NODE_ID}
+========================================================================
+EOF
+)
+    printf '%s
+' "$BANNER"
+    printf '%s
+' "$BANNER" >> "$LOG_FILE"
     exit 0
   else
     echo "[ERROR] Worker failed to connect within 6s. Recent log:" >&2
