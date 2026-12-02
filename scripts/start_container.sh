@@ -113,9 +113,9 @@ fi
 if [[ "$DAEMON" -eq 1 ]]; then
   : > "$LOG_FILE"
   if command -v setsid >/dev/null 2>&1; then
-    setsid "${CMD[@]}" < /dev/null > "$LOG_FILE" 2>&1 &
+    setsid "${CMD[@]}" < /dev/null >> "$LOG_FILE" 2>&1 &
   else
-    nohup "${CMD[@]}" < /dev/null > "$LOG_FILE" 2>&1 &
+    nohup "${CMD[@]}" < /dev/null >> "$LOG_FILE" 2>&1 &
   fi
   WORKER_PID=$!
   echo "$WORKER_PID" > "$PID_FILE"

@@ -131,9 +131,9 @@ fi
 if [[ "$DAEMON" -eq 1 ]]; then
   : > "$LOG_FILE"
   if command -v setsid >/dev/null 2>&1; then
-    setsid "${CMD[@]}" < /dev/null > "$LOG_FILE" 2>&1 &
+    setsid "${CMD[@]}" < /dev/null >> "$LOG_FILE" 2>&1 &
   else
-    nohup "${CMD[@]}" < /dev/null > "$LOG_FILE" 2>&1 &
+    nohup "${CMD[@]}" < /dev/null >> "$LOG_FILE" 2>&1 &
   fi
   RELAY_PID=$!
   echo "$RELAY_PID" > "$PID_FILE"
@@ -196,10 +196,10 @@ BANNER=$(cat <<EOF
 
 1. Run this command inside your target container:
 
-   ./scripts/start_container.sh \
-     --relay "${PUBLIC_URL}" \
-     --worker-token "${WORKER_TOKEN}" \
-     --scrub-env \
+   ./scripts/start_container.sh \\
+     --relay "${PUBLIC_URL}" \\
+     --worker-token "${WORKER_TOKEN}" \\
+     --scrub-env \\
      --daemon
 
 2. Once the container prints [OK], send this to your HTTP-only Cloud AI Sandbox:
