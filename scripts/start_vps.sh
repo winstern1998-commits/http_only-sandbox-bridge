@@ -139,6 +139,22 @@ python3 /tmp/sandbox_worker.py \
   --daemon
 EOF
         echo ""
+        if [[ "$LANG_ARG" == "en" ]]; then
+          cat <<EOF
+--- Container Worker Management Commands ---
+  Status: python3 /tmp/sandbox_worker.py --status
+  Stop:   python3 /tmp/sandbox_worker.py --stop
+  Log:    tail -n 50 /tmp/sandbox_worker.log
+EOF
+        else
+          cat <<EOF
+--- 目标容器常用管理命令（在容器内执行）---
+  查看状态: python3 /tmp/sandbox_worker.py --status
+  停止运行: python3 /tmp/sandbox_worker.py --stop
+  查看日志: tail -n 50 /tmp/sandbox_worker.log
+EOF
+        fi
+        echo ""
         print_prompt_card "$LANG_ARG"
       fi
       exit 0
