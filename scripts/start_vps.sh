@@ -69,18 +69,45 @@ if [[ "${1:-}" == "stop" ]]; then
 fi
 
 if [[ "${1:-}" == "status" ]]; then
+  LANG_ARG="zh"
+  if [[ "${2:-}" == "--lang" && -n "${3:-}" ]]; then
+    LANG_ARG="$3"
+  elif [[ "${2:-}" == "en" || "${2:-}" == "zh" ]]; then
+    LANG_ARG="$2"
+  fi
+
   if [[ -f "$PID_FILE" ]]; then
     PID="$(cat "$PID_FILE")"
     if kill -0 "$PID" 2>/dev/null; then
+      echo "========================================================================"
       echo "[RUNNING] VPS Relay PID $PID (log: $LOG_FILE)"
       if [[ -f "$ENV_FILE" ]]; then
         # shellcheck disable=SC1090
         source "$ENV_FILE"
-        echo "  Public URL: ${PUBLIC_URL:-unknown}"
-        echo "  Local Port: ${RELAY_HOST:-127.0.0.1}:${RELAY_PORT:-8765}"
-        python3 - "${RELAY_PORT:-8765}" "${CLIENT_TOKEN:-}" "${RELAY_TLS_CERT:-}" << 'PYST' || true
-import json, ssl, sys, urllib.request
-port, tok, tls = sys.argv[1], sys.argv[2], sys.argv[3]
+        URL="${PUBLIC_URL:-http://127.0.0.1:${RELAY_PORT:-8765}}"
+        echo "  Public URL:  ${URL}"
+        echo "  Local Bind:  ${RELAY_HOST:-127.0.0.1}:${RELAY_PORT:-8765}"
+        python3 - "${RELAY_PORT:-8765}" "${CLIENT_TOKEN:-}" "${RELAY_TLS_CERT:-}" "${STARTED_AT:-0}" "${CLIENT_TOKEN_TTL:-0}" "$LANG_ARG" << 'PYST' || true
+import json, ssl, sys, time, urllib.request
+port, tok, tls, started_s, ttl_s, lang = sys.argv[1:7]
+started, ttl = int(started_s or 0), int(ttl_s or 0)
+if ttl <= 0:
+    ttl_str = "Never expires" if lang == "en" else "永不过期"
+elif started > 0:
+    exp = started + ttl
+    rem = int(exp - time.time())
+    exp_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(exp))
+    if rem <= 0:
+        ttl_str = f"EXPIRED at {exp_str}" if lang == "en" else f"已过期（{exp_str}）"
+    else:
+        d, r = divmod(rem, 86400)
+        h, r = divmod(r, 3600)
+        m = r // 60
+        ttl_str = f"{exp_str} ({d}d {h}h {m}m remaining)" if lang == "en" else f"{exp_str}（剩余 {d}天 {h}小时 {m}分钟）"
+else:
+    ttl_str = f"{ttl}s"
+print(f"  Token TTL:   {ttl_str}")
+
 scheme = "https" if tls else "http"
 ctx = ssl._create_unverified_context() if tls else None
 req = urllib.request.Request(f"{scheme}://127.0.0.1:{port}/nodes", headers={"Authorization": f"Bearer {tok}"})
@@ -93,6 +120,26 @@ try:
 except Exception as exc:
     print(f"  [WARN] Could not query local /nodes: {exc}")
 PYST
+
+        CURL_TLS_FLAG=""
+        [[ -n "${TLS_PIN:-}" ]] && CURL_TLS_FLAG="-k "
+        echo ""
+        if [[ "$LANG_ARG" == "en" ]]; then
+          echo "--- Connect a New Container (Zero-Git One-Liner) ---"
+        else
+          echo "--- 新增容器接入命令（无需 git，直接复制执行）---"
+        fi
+        cat <<EOF
+curl ${CURL_TLS_FLAG}-fsSL "${URL}/bootstrap/worker.py" -o /tmp/sandbox_worker.py && \
+python3 /tmp/sandbox_worker.py \
+  --relay "${URL}" \
+  --worker-token "${WORKER_TOKEN:-}"${TLS_PIN:+ \
+  --tls-pin "${TLS_PIN}"} \
+  --scrub-env \
+  --daemon
+EOF
+        echo ""
+        print_prompt_card "$LANG_ARG"
       fi
       exit 0
     fi
@@ -147,7 +194,7 @@ while [[ $# -gt 0 ]]; do
     -h|--help)
       cat <<EOF
 Usage: ./scripts/start_vps.sh [options | status | stop | prompt [--lang zh|en]]
-  status                 Check if daemon Relay is running & list online nodes
+  status [--lang zh|en]  All-in-one: running status, online nodes, token TTL, new container command & AI prompt
   stop                   Stop background daemon started with --daemon
   prompt [--lang zh|en]  Print copy-paste prompt card for Cloud AI Sandboxes
   --host <ip>            Bind address (default: 0.0.0.0; use 127.0.0.1 behind Caddy/Nginx)
@@ -230,7 +277,9 @@ fi
 
 # Save .bridge.env (chmod 600) for status, prompt, --reuse-tokens, and systemd
 umask 077
+STARTED_AT="$(date +%s)"
 cat > "$ENV_FILE" <<EOF
+STARTED_AT=${STARTED_AT}
 RELAY_HOST=${HOST}
 RELAY_PORT=${PORT}
 PUBLIC_URL=${PUBLIC_URL}
@@ -306,7 +355,7 @@ for _ in $(seq 1 20); do
   if ! kill -0 "$RELAY_PID" 2>/dev/null; then
     break
   fi
-  if python3 - "$SCHEME" "$PORT" << 'PYRDY'
+  if python3 - "$SCHEME" "$PORT" << 'PYRDY' 2>/dev/null
 import ssl, sys, urllib.request
 scheme, port = sys.argv[1], sys.argv[2]
 ctx = ssl._create_unverified_context() if scheme == "https" else None

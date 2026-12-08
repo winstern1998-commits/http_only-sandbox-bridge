@@ -26,8 +26,7 @@ python3 scripts/setup_vps.py --lang en
 ```
 Daily management:
 ```bash
-./scripts/start_vps.sh status            # Check daemon & online nodes
-./scripts/start_vps.sh prompt --lang en  # Print copy-paste AI prompt card (zh or en)
+./scripts/start_vps.sh status --lang en  # All-in-one: status, online nodes, token TTL, new container command & AI prompt
 ./scripts/start_vps.sh stop              # Stop relay & revoke access immediately
 ```
 
