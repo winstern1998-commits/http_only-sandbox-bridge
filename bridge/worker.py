@@ -1,13 +1,18 @@
 #!/usr/bin/env python3
 """
-Standalone, zero-dependency Container Worker for http_only-sandbox-bridge (v0.3.0).
+Standalone, zero-dependency Worker for http_only-sandbox-bridge (v0.4.0).
 
-This file is 100% self-contained (Python 3.8+ standard library only, zero local imports).
-It can be downloaded directly from your VPS Relay via:
+Cross-platform: works on Linux, WSL, macOS, and native Windows (PowerShell).
+100% self-contained (Python 3.8+ standard library only, zero local imports).
+
+Download directly from your VPS Relay:
+  Linux/WSL/macOS:
     curl -fsSL <RELAY_URL>/bootstrap/worker.py -o /tmp/sandbox_worker.py
+  Windows (PowerShell):
+    curl.exe -fsSL <RELAY_URL>/bootstrap/worker.py -o "$env:TEMP\\sandbox_worker.py"
 
 Usage:
-    # Start in background (detached via setsid)
+    # Start in background (setsid on POSIX, detached process on Windows)
     python3 /tmp/sandbox_worker.py \\
       --relay https://bridge.example.com \\
       --worker-token <WORKER_TOKEN> \\
@@ -40,9 +45,11 @@ import urllib.parse
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
+
+IS_WINDOWS = os.name == "nt"
 
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -50,9 +57,26 @@ USER_AGENT = (
 )
 MAX_EXEC_OUTPUT_BYTES = 512 * 1024  # 512 KB per stream
 DEFAULT_MAX_LOG_BYTES = 50 * 1024 * 1024  # 50 MB per async job
-DEFAULT_SHELL = "/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh"
-DEFAULT_PID_FILE = "/tmp/sandbox_worker.pid"
-DEFAULT_LOG_FILE = "/tmp/sandbox_worker.log"
+
+if IS_WINDOWS:
+    _TEMP_DIR = tempfile.gettempdir()
+    DEFAULT_PID_FILE = os.path.join(_TEMP_DIR, "sandbox_worker.pid")
+    DEFAULT_LOG_FILE = os.path.join(_TEMP_DIR, "sandbox_worker.log")
+    DEFAULT_JOBS_DIR = os.path.join(_TEMP_DIR, "sandbox_bridge_jobs")
+    DEFAULT_SHELL = (
+        os.environ.get("BRIDGE_SHELL")
+        or shutil.which("powershell.exe")
+        or shutil.which("pwsh")
+        or "powershell.exe"
+    )
+else:
+    DEFAULT_PID_FILE = "/tmp/sandbox_worker.pid"
+    DEFAULT_LOG_FILE = "/tmp/sandbox_worker.log"
+    DEFAULT_JOBS_DIR = "/tmp/sandbox_bridge_jobs"
+    DEFAULT_SHELL = (
+        os.environ.get("BRIDGE_SHELL")
+        or ("/bin/bash" if os.path.exists("/bin/bash") else "/bin/sh")
+    )
 
 SENSITIVE_ENV_PREFIXES = (
     "AWS_",
@@ -77,6 +101,13 @@ SENSITIVE_ENV_SUFFIXES = (
     "_PASSWD",
     "_CREDENTIAL",
     "_CREDENTIALS",
+)
+
+POWERSHELL_UTF8_PREFIX = (
+    "$ProgressPreference = 'SilentlyContinue'; "
+    "[Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
+    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+    "$OutputEncoding = [System.Text.Encoding]::UTF8;\n"
 )
 
 
@@ -119,28 +150,81 @@ def build_subprocess_env(
     return env
 
 
+def build_shell_invocation(
+    cmd: str, is_windows: bool = IS_WINDOWS, shell_exe: str = DEFAULT_SHELL
+) -> Tuple[Any, Dict[str, Any]]:
+    """
+    Build platform-appropriate subprocess args and kwargs for executing `cmd`.
+    - On Windows: uses PowerShell `-EncodedCommand` (UTF-16LE base64) with UTF-8
+      console encoding prefix to avoid quoting/escaping bugs and GBK mojibake.
+    - On POSIX: uses `shell=True, executable=<bash/sh>`.
+    """
+    if is_windows:
+        wrapped = POWERSHELL_UTF8_PREFIX + cmd
+        encoded = base64.b64encode(wrapped.encode("utf-16-le")).decode("ascii")
+        args: List[str] = [
+            shell_exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-InputFormat",
+            "None",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded,
+        ]
+        kwargs: Dict[str, Any] = {
+            "shell": False,
+            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        }
+        return args, kwargs
+    return cmd, {"shell": True, "executable": shell_exe}
+
+
+def default_node_id(is_windows: bool = IS_WINDOWS) -> str:
+    host = socket.gethostname()
+    return f"{host}-win" if is_windows else host
+
+
 def detect_environment() -> Dict[str, Any]:
-    """Best-effort detection of runtime environment (K8s/WSL/Docker) and GPU/NPU."""
-    env_type = "linux"
-    if os.environ.get("KUBERNETES_SERVICE_HOST"):
-        env_type = "kubernetes"
-    elif Path("/proc/version").exists():
-        try:
-            pv = Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower()
-            if "microsoft" in pv or "wsl" in pv:
-                env_type = "wsl"
-            elif Path("/.dockerenv").exists():
-                env_type = "docker"
-        except OSError:
-            pass
+    """Best-effort detection of runtime environment (Windows/macOS/K8s/WSL/Docker) and GPU/NPU."""
+    if IS_WINDOWS:
+        env_type = "windows"
+        shell_name = "powershell"
+    elif sys.platform == "darwin":
+        env_type = "macos"
+        shell_name = os.path.basename(DEFAULT_SHELL)
+    else:
+        env_type = "linux"
+        shell_name = os.path.basename(DEFAULT_SHELL)
+        if os.environ.get("KUBERNETES_SERVICE_HOST"):
+            env_type = "kubernetes"
+        elif Path("/proc/version").exists():
+            try:
+                pv = (
+                    Path("/proc/version")
+                    .read_text(encoding="utf-8", errors="ignore")
+                    .lower()
+                )
+                if "microsoft" in pv or "wsl" in pv:
+                    env_type = "wsl"
+                elif Path("/.dockerenv").exists():
+                    env_type = "docker"
+            except OSError:
+                pass
 
     accelerators: Dict[str, Any] = {}
-    if shutil.which("nvidia-smi"):
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
         try:
+            extra_kw: Dict[str, Any] = {}
+            if IS_WINDOWS:
+                extra_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             out = subprocess.check_output(
-                ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+                [nvidia_smi, "--query-gpu=name", "--format=csv,noheader"],
                 stderr=subprocess.DEVNULL,
                 timeout=3,
+                **extra_kw,
             ).decode("utf-8", errors="ignore")
             gpus = [line.strip() for line in out.splitlines() if line.strip()]
             if gpus:
@@ -148,10 +232,11 @@ def detect_environment() -> Dict[str, Any]:
                 accelerators["gpu_model"] = gpus[0]
         except Exception:
             pass
-    if shutil.which("npu-smi"):
+    npu_smi = shutil.which("npu-smi")
+    if npu_smi:
         try:
             out = subprocess.check_output(
-                ["npu-smi", "info", "-l"],
+                [npu_smi, "info", "-l"],
                 stderr=subprocess.DEVNULL,
                 timeout=3,
             ).decode("utf-8", errors="ignore")
@@ -162,7 +247,7 @@ def detect_environment() -> Dict[str, Any]:
         except Exception:
             pass
 
-    info: Dict[str, Any] = {"env_type": env_type}
+    info: Dict[str, Any] = {"env_type": env_type, "shell": shell_name}
     if accelerators:
         info["accelerators"] = accelerators
     return info
@@ -194,6 +279,71 @@ def verify_tls_pin(relay_url: str, expected_pin: str, timeout: float = 8.0) -> N
                 raise RuntimeError(
                     f"TLS certificate fingerprint mismatch! expected={expected} actual={actual}"
                 )
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    if IS_WINDOWS:
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            handle = kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+            )
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_process_tree(pid: int, force: bool = False) -> None:
+    if IS_WINDOWS:
+        args = ["taskkill", "/T", "/PID", str(pid)]
+        if force:
+            args.insert(1, "/F")
+        try:
+            subprocess.run(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            return
+        except Exception:
+            pass
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        return
+
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    try:
+        os.killpg(pid, sig)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
 
 
 class JobManager:
@@ -245,15 +395,22 @@ class JobManager:
         job_id = uuid.uuid4().hex[:12]
         log_path = self.log_dir / f"{job_id}.log"
 
+        proc_args, proc_kwargs = build_shell_invocation(cmd)
+        if IS_WINDOWS:
+            proc_kwargs["creationflags"] = proc_kwargs.get("creationflags", 0) | getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0
+            )
+        else:
+            proc_kwargs["start_new_session"] = True
+
         proc = subprocess.Popen(
-            cmd,
-            shell=True,
-            executable=DEFAULT_SHELL,
+            proc_args,
             cwd=cwd,
             env=env,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            start_new_session=True,
+            **proc_kwargs,
         )
 
         record = {
@@ -371,11 +528,7 @@ class JobManager:
                 return None
             proc = record.get("proc")
             if proc is not None and proc.poll() is None:
-                sig = signal.SIGKILL if force else signal.SIGTERM
-                try:
-                    os.killpg(proc.pid, sig)
-                except ProcessLookupError:
-                    pass
+                _terminate_process_tree(proc.pid, force=force)
                 record["status"] = "killed"
                 self._persist(record)
             return self._serialize(record)
@@ -416,7 +569,7 @@ class TaskExecutor:
         if not raw_path:
             target = self.workdir
         else:
-            p = Path(raw_path)
+            p = Path(raw_path).expanduser()
             target = p.resolve() if p.is_absolute() else (self.workdir / p).resolve()
 
         if self.strict_workdir:
@@ -472,16 +625,17 @@ class TaskExecutor:
         extra_env = body.get("env") if isinstance(body.get("env"), dict) else None
         env = build_subprocess_env(self.scrub_env, extra_env)
 
+        proc_args, proc_kwargs = build_shell_invocation(cmd)
         t0 = time.time()
         try:
             res = subprocess.run(
-                cmd,
-                shell=True,
-                executable=DEFAULT_SHELL,
+                proc_args,
                 cwd=str(cwd_path),
                 env=env,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=timeout,
+                **proc_kwargs,
             )
             duration = round(time.time() - t0, 3)
             return 200, {
@@ -708,7 +862,8 @@ class WorkerClient:
                         "OK",
                         f"Connected to Relay ({self.relay_url}) as node '{self.node_id}' "
                         f"[default_cwd={self.executor.workdir}, strict={self.executor.strict_workdir}, "
-                        f"scrub_env={self.executor.scrub_env}, env={self._env_meta.get('env_type')}]",
+                        f"scrub_env={self.executor.scrub_env}, env={self._env_meta.get('env_type')}, "
+                        f"shell={self._env_meta.get('shell')}]",
                     )
                     connected = True
                     backoff = 1.0
@@ -747,14 +902,6 @@ class WorkerClient:
         self._stop.set()
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except OSError:
-        return False
-
-
 def handle_stop(pid_file: str) -> int:
     pf = Path(pid_file)
     if not pf.exists():
@@ -767,14 +914,11 @@ def handle_stop(pid_file: str) -> int:
         print("[INFO] Removed invalid PID file.")
         return 0
     if _pid_alive(pid):
-        try:
-            os.kill(pid, signal.SIGTERM)
-            time.sleep(0.5)
-            if _pid_alive(pid):
-                os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
-        print(f"[OK] Stopped Container Worker (PID {pid}).")
+        _terminate_process_tree(pid, force=False)
+        time.sleep(0.5)
+        if _pid_alive(pid):
+            _terminate_process_tree(pid, force=True)
+        print(f"[OK] Stopped Worker (PID {pid}).")
     else:
         print(f"[INFO] Stale PID file found (PID {pid} not running).")
     pf.unlink(missing_ok=True)
@@ -794,7 +938,7 @@ def handle_status(pid_file: str, log_file: str) -> int:
     if not _pid_alive(pid):
         print(f"[STOPPED] Worker PID {pid} is no longer running.")
         return 1
-    print(f"[RUNNING] Container Worker PID {pid} (log: {log_file})")
+    print(f"[RUNNING] Worker PID {pid} (log: {log_file})")
     lf = Path(log_file)
     if lf.exists():
         lines = lf.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -806,7 +950,7 @@ def precheck_relay(relay_url: str, insecure_tls: bool, tls_pin: str) -> None:
     if tls_pin:
         try:
             verify_tls_pin(relay_url, tls_pin)
-            print(f"[OK] Verified TLS certificate SHA-256 pin.")
+            print("[OK] Verified TLS certificate SHA-256 pin.")
         except Exception as exc:
             print(f"[ERROR] {exc}", file=sys.stderr)
             sys.exit(1)
@@ -819,19 +963,34 @@ def precheck_relay(relay_url: str, insecure_tls: bool, tls_pin: str) -> None:
             if resp.status != 200:
                 raise RuntimeError(f"Unexpected status {resp.status}")
     except urllib.error.HTTPError as exc:
-        print(f"[ERROR] Relay health check failed ({url}): HTTP {exc.code} {exc.reason}", file=sys.stderr)
+        print(
+            f"[ERROR] Relay health check failed ({url}): HTTP {exc.code} {exc.reason}",
+            file=sys.stderr,
+        )
         if exc.code == 502:
-            print("[HINT] 502 Bad Gateway: Caddy/Nginx is up, but VPS Relay is not running on the backend port.", file=sys.stderr)
+            print(
+                "[HINT] 502 Bad Gateway: Caddy/Nginx is up, but VPS Relay is not running on the backend port.",
+                file=sys.stderr,
+            )
         elif exc.code == 403:
-            print("[HINT] 403 Forbidden: Blocked by Cloudflare WAF or proxy.", file=sys.stderr)
+            print(
+                "[HINT] 403 Forbidden: Blocked by Cloudflare WAF or proxy.",
+                file=sys.stderr,
+            )
         sys.exit(1)
     except ssl.SSLError as exc:
         print(f"[ERROR] TLS verification failed for {url}: {exc}", file=sys.stderr)
-        print("[HINT] If VPS uses a self-signed certificate, pass --tls-pin <SHA256> (recommended) or --insecure-tls.", file=sys.stderr)
+        print(
+            "[HINT] If VPS uses a self-signed certificate, pass --tls-pin <SHA256> (recommended) or --insecure-tls.",
+            file=sys.stderr,
+        )
         sys.exit(1)
     except Exception as exc:
         print(f"[ERROR] Cannot reach VPS Relay at {url}: {exc}", file=sys.stderr)
-        print("[HINT] Check: (1) VPS Relay is running, (2) VPS firewall & cloud security group allow the port, (3) container has outbound access.", file=sys.stderr)
+        print(
+            "[HINT] Check: (1) VPS Relay is running, (2) VPS firewall & cloud security group allow the port, (3) machine has outbound access.",
+            file=sys.stderr,
+        )
         sys.exit(1)
 
 
@@ -857,8 +1016,13 @@ def launch_daemon(args: argparse.Namespace) -> int:
 
     # Build child command without --daemon
     script_path = os.path.abspath(__file__)
+    daemon_py = sys.executable
+    if IS_WINDOWS:
+        pyw = Path(sys.executable).with_name("pythonw.exe")
+        if pyw.exists():
+            daemon_py = str(pyw)
     cmd = [
-        sys.executable,
+        daemon_py,
         script_path,
         "--relay",
         args.relay,
@@ -884,13 +1048,22 @@ def launch_daemon(args: argparse.Namespace) -> int:
     if args.audit_log:
         cmd.extend(["--audit-log", args.audit_log])
 
+    popen_kwargs: Dict[str, Any] = {}
+    if IS_WINDOWS:
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True  # Equivalent to setsid
+
     with open(lf, "ab") as log_fh, open(os.devnull, "rb") as devnull:
         proc = subprocess.Popen(
             cmd,
             stdin=devnull,
             stdout=log_fh,
             stderr=subprocess.STDOUT,
-            start_new_session=True,  # Equivalent to setsid
+            **popen_kwargs,
         )
 
     pf.write_text(f"{proc.pid}\n", encoding="utf-8")
@@ -914,20 +1087,24 @@ def launch_daemon(args: argparse.Namespace) -> int:
     if not connected_line:
         print("[ERROR] Worker failed to connect within 8s. Recent log:", file=sys.stderr)
         if lf.exists():
-            print(lf.read_text(encoding="utf-8", errors="replace")[-2000:], file=sys.stderr)
+            print(
+                lf.read_text(encoding="utf-8", errors="replace")[-2000:],
+                file=sys.stderr,
+            )
         handle_stop(args.pid_file)
         return 1
 
+    py_cmd = f'python "{script_path}"' if IS_WINDOWS else f"python3 {script_path}"
     banner = (
         "\n========================================================================\n"
-        "[OK] Container Worker is running and connected to Relay!\n"
+        "[OK] Worker is running and connected to Relay!\n"
         "========================================================================\n"
         f"{connected_line}\n\n"
         f"Node ID:   {args.node_id}\n"
         f"Relay URL: {args.relay}\n"
         f"Mode:      DAEMON (PID {proc.pid}, log: {args.log_file})\n"
-        f"Status:    python3 {script_path} --status\n"
-        f"Stop:      python3 {script_path} --stop\n\n"
+        f"Status:    {py_cmd} --status\n"
+        f"Stop:      {py_cmd} --stop\n\n"
         "Tip for Cloud AI Sandbox (specify node_id when multiple nodes are online):\n"
         f"  Bridge URL: {args.relay}\n"
         f"  Target Node (node_id): {args.node_id}\n"
@@ -940,11 +1117,15 @@ def launch_daemon(args: argparse.Namespace) -> int:
 
 
 def main() -> None:
-    default_cwd = os.environ.get("BRIDGE_WORKDIR") or os.path.expanduser("~") or "/"
-    parser = argparse.ArgumentParser(
-        description="Standalone Container Worker for http_only-sandbox-bridge"
+    default_cwd = os.environ.get("BRIDGE_WORKDIR") or os.path.expanduser("~") or (
+        os.getcwd() if IS_WINDOWS else "/"
     )
-    parser.add_argument("--relay", default=os.environ.get("RELAY_URL", ""), help="VPS Relay URL")
+    parser = argparse.ArgumentParser(
+        description="Standalone Cross-Platform Worker for http_only-sandbox-bridge"
+    )
+    parser.add_argument(
+        "--relay", default=os.environ.get("RELAY_URL", ""), help="VPS Relay URL"
+    )
     parser.add_argument(
         "--worker-token",
         default=os.environ.get("WORKER_TOKEN", ""),
@@ -952,13 +1133,13 @@ def main() -> None:
     )
     parser.add_argument(
         "--node-id",
-        default=os.environ.get("NODE_ID", socket.gethostname()),
-        help="Short identifier for this node (e.g. npu16, cpu2, wsl)",
+        default=os.environ.get("NODE_ID", default_node_id()),
+        help="Short identifier for this node (e.g. npu16, cpu2, wsl, laptop-win)",
     )
     parser.add_argument(
         "--workdir",
         default=default_cwd,
-        help="Fallback cwd when a request omits 'cwd' (default: $HOME or /)",
+        help="Fallback cwd when a request omits 'cwd' (default: user home directory)",
     )
     parser.add_argument(
         "--strict-workdir",
@@ -978,7 +1159,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--log-dir",
-        default=os.environ.get("BRIDGE_LOG_DIR", "/tmp/sandbox_bridge_jobs"),
+        default=os.environ.get("BRIDGE_LOG_DIR", DEFAULT_JOBS_DIR),
     )
     parser.add_argument(
         "--audit-log",
@@ -998,12 +1179,18 @@ def main() -> None:
     parser.add_argument(
         "--daemon",
         action="store_true",
-        help="Run detached in background (setsid) and write PID/log files",
+        help="Run detached in background and write PID/log files",
     )
-    parser.add_argument("--status", action="store_true", help="Check daemon worker status")
+    parser.add_argument(
+        "--status", action="store_true", help="Check daemon worker status"
+    )
     parser.add_argument("--stop", action="store_true", help="Stop daemon worker")
-    parser.add_argument("--pid-file", default=os.environ.get("WORKER_PID_FILE", DEFAULT_PID_FILE))
-    parser.add_argument("--log-file", default=os.environ.get("WORKER_LOG_FILE", DEFAULT_LOG_FILE))
+    parser.add_argument(
+        "--pid-file", default=os.environ.get("WORKER_PID_FILE", DEFAULT_PID_FILE)
+    )
+    parser.add_argument(
+        "--log-file", default=os.environ.get("WORKER_LOG_FILE", DEFAULT_LOG_FILE)
+    )
     args = parser.parse_args()
 
     if args.stop:

@@ -125,9 +125,9 @@ PYST
         [[ -n "${TLS_PIN:-}" ]] && CURL_TLS_FLAG="-k "
         echo ""
         if [[ "$LANG_ARG" == "en" ]]; then
-          echo "--- Connect a New Container (Zero-Git One-Liner) ---"
+          echo "--- Connect a New Node: Linux / WSL / macOS (Zero-Git One-Liner) ---"
         else
-          echo "--- 新增容器接入命令（无需 git，直接复制执行）---"
+          echo "--- 新增节点接入命令：Linux / WSL / macOS（无需 git，直接复制执行）---"
         fi
         cat <<EOF
 curl ${CURL_TLS_FLAG}-fsSL "${URL}/bootstrap/worker.py" -o /tmp/sandbox_worker.py && \
@@ -140,18 +140,33 @@ python3 /tmp/sandbox_worker.py \
 EOF
         echo ""
         if [[ "$LANG_ARG" == "en" ]]; then
+          echo "--- Connect a New Node: Windows PowerShell (Zero-Git One-Liner) ---"
+        else
+          echo "--- 新增节点接入命令：Windows PowerShell（无需 git，直接复制执行）---"
+        fi
+        cat <<EOF
+curl.exe ${CURL_TLS_FLAG}-fsSL "${URL}/bootstrap/worker.py" -o "\$env:TEMP\sandbox_worker.py"; if (\$?) { python "\$env:TEMP\sandbox_worker.py" --relay "${URL}" --worker-token "${WORKER_TOKEN:-}"${TLS_PIN:+ --tls-pin "${TLS_PIN}"} --scrub-env --daemon }
+EOF
+        echo ""
+        if [[ "$LANG_ARG" == "en" ]]; then
           cat <<EOF
---- Container Worker Management Commands ---
-  Status: python3 /tmp/sandbox_worker.py --status
-  Stop:   python3 /tmp/sandbox_worker.py --stop
-  Log:    tail -n 50 /tmp/sandbox_worker.log
+--- Target Node Management Commands ---
+  [Linux/WSL] Status: python3 /tmp/sandbox_worker.py --status
+  [Linux/WSL] Stop:   python3 /tmp/sandbox_worker.py --stop
+  [Linux/WSL] Log:    tail -n 50 /tmp/sandbox_worker.log
+  [Windows]   Status: python "\$env:TEMP\sandbox_worker.py" --status
+  [Windows]   Stop:   python "\$env:TEMP\sandbox_worker.py" --stop
+  [Windows]   Log:    Get-Content "\$env:TEMP\sandbox_worker.log" -Tail 50
 EOF
         else
           cat <<EOF
---- 目标容器常用管理命令（在容器内执行）---
-  查看状态: python3 /tmp/sandbox_worker.py --status
-  停止运行: python3 /tmp/sandbox_worker.py --stop
-  查看日志: tail -n 50 /tmp/sandbox_worker.log
+--- 目标节点常用管理命令（在目标机/容器内执行）---
+  [Linux/WSL] 查看状态: python3 /tmp/sandbox_worker.py --status
+  [Linux/WSL] 停止运行: python3 /tmp/sandbox_worker.py --stop
+  [Linux/WSL] 查看日志: tail -n 50 /tmp/sandbox_worker.log
+  [Windows]   查看状态: python "\$env:TEMP\sandbox_worker.py" --status
+  [Windows]   停止运行: python "\$env:TEMP\sandbox_worker.py" --stop
+  [Windows]   查看日志: Get-Content "\$env:TEMP\sandbox_worker.log" -Tail 50
 EOF
         fi
         echo ""
@@ -426,8 +441,9 @@ BANNER=$(cat <<EOF
 [OK] VPS Relay is running and passed local /health check!
 ========================================================================
 
-1. Run this ONE-LINER inside your target container (no git / GitHub needed):
+1. Run this ONE-LINER on your target machine/container (no git / GitHub needed):
 
+   [Linux / WSL / macOS]
    curl ${CURL_TLS_FLAG}-fsSL "${PUBLIC_URL}/bootstrap/worker.py" -o /tmp/sandbox_worker.py && \\
    python3 /tmp/sandbox_worker.py \\
      --relay "${PUBLIC_URL}" \\
@@ -435,6 +451,9 @@ BANNER=$(cat <<EOF
      --tls-pin "${TLS_PIN}"} \\
      --scrub-env \\
      --daemon
+
+   [Windows PowerShell]
+   curl.exe ${CURL_TLS_FLAG}-fsSL "${PUBLIC_URL}/bootstrap/worker.py" -o "\$env:TEMP\sandbox_worker.py"; if (\$?) { python "\$env:TEMP\sandbox_worker.py" --relay "${PUBLIC_URL}" --worker-token "${WORKER_TOKEN}"${TLS_PIN:+ --tls-pin "${TLS_PIN}"} --scrub-env --daemon }
 
 2. Once the container prints [OK], send this to your HTTP-only Cloud AI Sandbox:
 

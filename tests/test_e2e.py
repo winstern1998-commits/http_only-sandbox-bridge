@@ -231,8 +231,23 @@ class BridgeE2ETest(unittest.TestCase):
         with urllib.request.urlopen(req, timeout=10) as resp:
             self.assertEqual(resp.status, 200)
             body = resp.read().decode("utf-8")
-        self.assertIn("Standalone, zero-dependency Container Worker", body)
+        self.assertIn("Standalone, zero-dependency Worker", body)
         self.assertNotIn("from bridge.", body)
+
+    def test_windows_powershell_invocation_builder(self) -> None:
+        import base64
+        from bridge.worker import build_shell_invocation, default_node_id, POWERSHELL_UTF8_PREFIX
+
+        cmd = 'Write-Output "你好 $env:USERNAME"'
+        args, kwargs = build_shell_invocation(cmd, is_windows=True, shell_exe="powershell.exe")
+        self.assertFalse(kwargs["shell"])
+        self.assertEqual(args[0], "powershell.exe")
+        self.assertIn("-EncodedCommand", args)
+        decoded = base64.b64decode(args[-1]).decode("utf-16-le")
+        self.assertTrue(decoded.startswith(POWERSHELL_UTF8_PREFIX))
+        self.assertTrue(decoded.endswith(cmd))
+        self.assertTrue(default_node_id(is_windows=True).endswith("-win"))
+        self.assertFalse(default_node_id(is_windows=False).endswith("-win"))
 
 if __name__ == "__main__":
     unittest.main()
