@@ -249,5 +249,154 @@ class BridgeE2ETest(unittest.TestCase):
         self.assertTrue(default_node_id(is_windows=True).endswith("-win"))
         self.assertFalse(default_node_id(is_windows=False).endswith("-win"))
 
+    def test_oauth21_discovery_pkce_refresh_and_edit_file(self) -> None:
+        import base64
+        import hashlib
+        import urllib.parse
+
+        # 1. Unauthenticated POST /mcp returns 401 with WWW-Authenticate resource_metadata
+        req = urllib.request.Request(
+            f"{self.base_url}/mcp",
+            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req, timeout=10)
+        self.assertEqual(ctx.exception.code, 401)
+        www_auth = ctx.exception.headers.get("WWW-Authenticate", "")
+        self.assertIn("resource_metadata=", www_auth)
+
+        # 2. RFC 9728 Protected Resource Metadata & RFC 8414 Authorization Server Metadata
+        st, prm = self._req("GET", "/.well-known/oauth-protected-resource", auth=False)
+        self.assertEqual(st, 200)
+        self.assertTrue(prm["resource"].endswith("/mcp"))
+        st, asm = self._req("GET", "/.well-known/oauth-authorization-server", auth=False)
+        self.assertEqual(st, 200)
+        self.assertIn("/oauth/authorize", asm["authorization_endpoint"])
+        self.assertIn("/oauth/token", asm["token_endpoint"])
+        self.assertIn("/oauth/register", asm["registration_endpoint"])
+
+        # 3. RFC 7591 Dynamic Client Registration
+        st, reg = self._req(
+            "POST",
+            "/oauth/register",
+            {
+                "client_name": "Gemini Web Test",
+                "redirect_uris": ["https://gemini.google.com/oauth/callback"],
+                "token_endpoint_auth_method": "none",
+            },
+            auth=False,
+        )
+        self.assertEqual(st, 201)
+        cid = reg["client_id"]
+
+        # 4. PKCE S256 + POST /oauth/authorize (no redirect follow)
+        verifier = "test_pkce_verifier_0123456789abcdef0123456789abcdef"
+        challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest()).rstrip(b"=").decode("ascii")
+
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                return None
+
+        opener = urllib.request.build_opener(NoRedirect)
+        form_data = urllib.parse.urlencode({
+            "client_id": cid,
+            "redirect_uri": "https://gemini.google.com/oauth/callback",
+            "state": "xyz123",
+            "scope": "mcp:tools",
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+            "decision": "approve",
+            "admin_secret": self.client_token,
+        }).encode("utf-8")
+        auth_req = urllib.request.Request(
+            f"{self.base_url}/oauth/authorize",
+            data=form_data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with self.assertRaises(urllib.error.HTTPError) as rctx:
+            opener.open(auth_req, timeout=10)
+        self.assertEqual(rctx.exception.code, 302)
+        loc = rctx.exception.headers.get("Location", "")
+        qs = urllib.parse.parse_qs(urllib.parse.urlparse(loc).query)
+        self.assertEqual(qs["state"][0], "xyz123")
+        code = qs["code"][0]
+
+        # 5. Exchange code for access_token + refresh_token
+        tok_data = urllib.parse.urlencode({
+            "grant_type": "authorization_code",
+            "code": code,
+            "client_id": cid,
+            "redirect_uri": "https://gemini.google.com/oauth/callback",
+            "code_verifier": verifier,
+        }).encode("utf-8")
+        tok_req = urllib.request.Request(
+            f"{self.base_url}/oauth/token",
+            data=tok_data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(tok_req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            toks = json.loads(resp.read().decode("utf-8"))
+        access_token = toks["access_token"]
+        refresh_token = toks["refresh_token"]
+
+        # 6. Use OAuth access_token to write_file & edit_file via MCP /mcp
+        st, _ = self._req(
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "write_file",
+                    "arguments": {"path": "note.md", "content": "hello world\nline two\n"},
+                },
+            },
+            token=access_token,
+        )
+        self.assertEqual(st, 200)
+
+        st, edit_resp = self._req(
+            "POST",
+            "/mcp",
+            {
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "edit_file",
+                    "arguments": {"path": "note.md", "old_text": "world", "new_text": "gemini-mcp"},
+                },
+            },
+            token=access_token,
+        )
+        self.assertEqual(st, 200)
+        self.assertFalse(edit_resp["result"]["isError"])
+        st, read_res = self._req("GET", "/file?path=note.md", token=access_token)
+        self.assertEqual(st, 200)
+        self.assertEqual(read_res["content"], "hello gemini-mcp\nline two\n")
+
+        # 7. Refresh token flow
+        ref_data = urllib.parse.urlencode({
+            "grant_type": "refresh_token",
+            "refresh_token": refresh_token,
+            "client_id": cid,
+        }).encode("utf-8")
+        ref_req = urllib.request.Request(
+            f"{self.base_url}/oauth/token",
+            data=ref_data,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        with urllib.request.urlopen(ref_req, timeout=10) as resp:
+            self.assertEqual(resp.status, 200)
+            new_toks = json.loads(resp.read().decode("utf-8"))
+        self.assertNotEqual(new_toks["access_token"], access_token)
+
 if __name__ == "__main__":
     unittest.main()

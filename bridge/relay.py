@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 """
-VPS-side zero-dependency HTTP Relay Server (v0.2.0).
+VPS-side zero-dependency HTTP Relay & OAuth 2.1 Streamable HTTP MCP Server (v0.5.0).
 
 Architecture:
-    Cloud Sandbox (HTTP/HTTPS outbound only) or MCP Client
-        --[Bearer CLIENT_TOKEN]--> VPS Relay (REST API + Streamable HTTP /mcp)
-        <--[HTTP Long-Polling + WORKER_TOKEN]-- Target Container Worker
+    Gemini Web / Claude Web / MCP Client / HTTP-only Cloud Sandbox
+        --[OAuth 2.1 or Bearer CLIENT_TOKEN]--> VPS Relay (REST API + Streamable HTTP /mcp)
+        <--[HTTP Long-Polling + WORKER_TOKEN]-- Target Workers (Linux / WSL / Windows / K8s)
 
 All communication uses Python 3 standard library only (no pip, no socat, no SSH).
 """
 
 import argparse
+import base64
 import json
 import os
 import queue
@@ -21,39 +22,47 @@ import time
 import urllib.parse
 import uuid
 from collections import deque
-from pathlib import Path
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 from bridge import __version__
 from bridge.common import MAX_BODY_BYTES, audit_log, log, safe_equal
+from bridge.oauth import (
+    DEFAULT_STATIC_CLIENT_ID,
+    OAuthStore,
+    build_authorization_server_metadata,
+    build_protected_resource_metadata,
+    render_authorize_html,
+)
 
 NODE_OFFLINE_SEC = 75.0
-MCP_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26"
 
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
         "name": "list_nodes",
-        "description": "List all connected container workers and their status/metadata.",
+        "description": "List all connected workers (Linux containers, WSL, Windows PowerShell, VPS) with their online status, OS, shell type, and metadata.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "exec_command",
-        "description": "Execute a synchronous shell command inside the target container (max timeout 120s).",
+        "description": "Execute a synchronous shell command on a target node (bash on Linux/WSL/macOS, PowerShell on Windows; max timeout 120s).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "cmd": {"type": "string", "description": "Shell command to run"},
                 "cwd": {"type": "string", "description": "Optional working directory"},
                 "timeout": {"type": "number", "description": "Timeout in seconds (1-120, default 30)"},
-                "node_id": {"type": "string", "description": "Optional target node_id when multiple nodes are online"},
+                "node_id": {"type": "string", "description": "Target node_id (optional when only 1 node is online; check list_nodes)"},
             },
             "required": ["cmd"],
         },
     },
     {
         "name": "start_job",
-        "description": "Start a long-running background shell job in the container and return its job_id.",
+        "description": "Start a long-running background shell job on a target node and return its job_id.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -80,12 +89,12 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "kill_job",
-        "description": "Terminate a running background job.",
+        "description": "Terminate a running background job and its process tree.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "description": "Job ID to terminate"},
-                "force": {"type": "boolean", "description": "Send SIGKILL instead of SIGTERM"},
+                "force": {"type": "boolean", "description": "Force kill (SIGKILL / taskkill /F)"},
                 "node_id": {"type": "string", "description": "Optional target node_id"},
             },
             "required": ["job_id"],
@@ -93,7 +102,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "read_file",
-        "description": "Read a file inside the container working directory (utf-8 or base64).",
+        "description": "Read a file on a target node (utf-8 or base64, supports byte offset/limit).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -108,7 +117,7 @@ MCP_TOOLS: List[Dict[str, Any]] = [
     },
     {
         "name": "write_file",
-        "description": "Atomically write content to a file inside the container working directory.",
+        "description": "Atomically write content to a file on a target node.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -119,6 +128,21 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "node_id": {"type": "string", "description": "Optional target node_id"},
             },
             "required": ["path", "content"],
+        },
+    },
+    {
+        "name": "edit_file",
+        "description": "In-place targeted text replacement inside a UTF-8 file on a target node (requires unique match unless replace_all=true).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Target file path"},
+                "old_text": {"type": "string", "description": "Exact text to find"},
+                "new_text": {"type": "string", "description": "Replacement text"},
+                "replace_all": {"type": "boolean", "description": "Replace all occurrences (default false)"},
+                "node_id": {"type": "string", "description": "Optional target node_id"},
+            },
+            "required": ["path", "old_text", "new_text"],
         },
     },
 ]
@@ -209,9 +233,14 @@ class RelayState:
         rate_limit_max_failures: int = 15,
         rate_limit_window_sec: float = 60.0,
         rate_limit_ban_sec: float = 120.0,
+        public_url: str = "",
+        oauth_state_file: Optional[str] = None,
+        oauth_client_id: str = DEFAULT_STATIC_CLIENT_ID,
+        oauth_client_secret: Optional[str] = None,
     ) -> None:
         self.client_token = client_token
         self.worker_token = worker_token
+        self.public_url = public_url.strip().rstrip("/")
         self.started_at = time.time()
         self.client_token_expires_at = (
             self.started_at + client_token_ttl if client_token_ttl > 0 else 0.0
@@ -223,16 +252,26 @@ class RelayState:
             window_sec=rate_limit_window_sec,
             ban_sec=rate_limit_ban_sec,
         )
+        self.oauth = OAuthStore(
+            admin_secret=client_token,
+            static_client_id=oauth_client_id,
+            static_client_secret=oauth_client_secret,
+            access_token_ttl=client_token_ttl if client_token_ttl > 0 else 7 * 24 * 3600,
+            state_file=oauth_state_file,
+        )
         self._lock = threading.Lock()
         self._nodes: Dict[str, NodeSession] = {}
         self._pending: Dict[str, PendingRequest] = {}
 
     def is_client_token_valid(self, token: str) -> Tuple[bool, str]:
-        if not safe_equal(token, self.client_token):
-            return False, "Invalid client token"
-        if self.client_token_expires_at and time.time() > self.client_token_expires_at:
-            return False, "Client token expired"
-        return True, ""
+        if safe_equal(token, self.client_token):
+            if self.client_token_expires_at and time.time() > self.client_token_expires_at:
+                return False, "Client token expired"
+            return True, ""
+        ok, _ = self.oauth.is_access_token_valid(token)
+        if ok:
+            return True, ""
+        return False, "Invalid client token"
 
     def register_node(self, node_id: str, meta: Dict[str, Any]) -> NodeSession:
         with self._lock:
@@ -258,7 +297,7 @@ class RelayState:
             if len(online) == 1:
                 return online[0], ""
             if len(online) == 0:
-                return None, "No container worker is currently online"
+                return None, "No worker is currently online"
             ids = ", ".join(n.node_id for n in online)
             return None, f"Multiple nodes online ({ids}); please specify 'node_id'"
 
@@ -332,6 +371,28 @@ class RelayHandler(BaseHTTPRequestHandler):
                 return xff.split(",")[0].strip()
         return self.client_address[0]
 
+    def _public_origin(self) -> str:
+        if self.server.state.public_url:
+            return self.server.state.public_url
+        proto = self.headers.get("X-Forwarded-Proto", "").split(",")[0].strip()
+        if not proto:
+            proto = "https" if isinstance(self.connection, ssl.SSLSocket) else "http"
+        host = self.headers.get("X-Forwarded-Host", "").split(",")[0].strip()
+        if not host:
+            host = self.headers.get("Host", "").strip()
+        if not host:
+            h, p = self.server.server_address[:2]
+            host = f"{h}:{p}"
+        return f"{proto}://{host}".rstrip("/")
+
+    def _cors_headers(self) -> Dict[str, str]:
+        return {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version",
+            "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
+        }
+
     def log_message(self, format: str, *args: Any) -> None:
         if args and isinstance(args[0], str) and "/_internal/worker/poll" in args[0]:
             return
@@ -348,18 +409,41 @@ class RelayHandler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
+        for k, v in self._cors_headers().items():
+            self.send_header(k, v)
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_empty(self, status: int) -> None:
+    def _send_html(self, status: int, html_body: str) -> None:
+        raw = html_body.encode("utf-8")
         self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _send_redirect(self, location: str) -> None:
+        self.send_response(302)
+        self.send_header("Location", location)
         self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
         self.end_headers()
 
-    def _read_json(self) -> Optional[Dict[str, Any]]:
+    def _send_empty(self, status: int, extra_headers: Optional[Dict[str, str]] = None) -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        for k, v in self._cors_headers().items():
+            self.send_header(k, v)
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+
+    def _read_raw_body(self) -> Optional[bytes]:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -368,7 +452,14 @@ class RelayHandler(BaseHTTPRequestHandler):
         if length < 0 or length > MAX_BODY_BYTES:
             self._send_json(413, {"error": "Payload too large"})
             return None
-        raw = self.rfile.read(length) if length > 0 else b"{}"
+        return self.rfile.read(length) if length > 0 else b""
+
+    def _read_json(self) -> Optional[Dict[str, Any]]:
+        raw = self._read_raw_body()
+        if raw is None:
+            return None
+        if not raw:
+            return {}
         try:
             data = json.loads(raw.decode("utf-8"))
         except Exception as exc:
@@ -378,6 +469,22 @@ class RelayHandler(BaseHTTPRequestHandler):
             self._send_json(400, {"error": "JSON body must be an object"})
             return None
         return data
+
+    def _read_form_or_json(self) -> Optional[Dict[str, str]]:
+        raw = self._read_raw_body()
+        if raw is None:
+            return None
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        text = raw.decode("utf-8", errors="replace")
+        if "application/json" in ctype:
+            try:
+                obj = json.loads(text) if text.strip() else {}
+                return {str(k): "" if v is None else str(v) for k, v in obj.items()}
+            except Exception as exc:
+                self._send_json(400, {"error": "invalid_request", "error_description": str(exc)})
+                return None
+        parsed = urllib.parse.parse_qs(text, keep_blank_values=True)
+        return {k: v[0] if v else "" for k, v in parsed.items()}
 
     def _check_rate_limit(self) -> bool:
         ip = self._client_ip()
@@ -391,12 +498,18 @@ class RelayHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _record_auth_failure(self, message: str) -> None:
+    def _record_auth_failure(self, message: str, include_oauth_challenge: bool = False) -> None:
         ip = self._client_ip()
         newly_banned = self.server.state.rate_limiter.record_failure(ip)
         if newly_banned:
             log("WARN", f"Rate-limiting IP {ip} after repeated 401 failures")
-        self._send_json(401, {"error": message})
+        extra: Optional[Dict[str, str]] = None
+        if include_oauth_challenge:
+            origin = self._public_origin()
+            extra = {
+                "WWW-Authenticate": f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource"'
+            }
+        self._send_json(401, {"error": message}, extra_headers=extra)
 
     def _auth_worker(self) -> bool:
         if not self._check_rate_limit():
@@ -407,17 +520,20 @@ class RelayHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _auth_client(self) -> bool:
+    def _auth_client(self, include_oauth_challenge: bool = True) -> bool:
         if not self._check_rate_limit():
             return False
         auth = self.headers.get("Authorization", "")
         if not auth.startswith("Bearer "):
-            self._record_auth_failure("Missing Authorization: Bearer <token>")
+            self._record_auth_failure(
+                "Missing Authorization: Bearer <token>",
+                include_oauth_challenge=include_oauth_challenge,
+            )
             return False
         token = auth[len("Bearer ") :].strip()
         ok, reason = self.server.state.is_client_token_valid(token)
         if not ok:
-            self._record_auth_failure(reason)
+            self._record_auth_failure(reason, include_oauth_challenge=include_oauth_challenge)
             return False
         return True
 
@@ -454,8 +570,161 @@ class RelayHandler(BaseHTTPRequestHandler):
         status, res = self._dispatch_to_node_raw(node_id, action, payload, timeout=timeout)
         self._send_json(status, res)
 
+    # ---------------- OAuth 2.1 Handlers ----------------
+
+    def _handle_oauth_register(self) -> None:
+        body = self._read_json()
+        if body is None:
+            return
+        try:
+            rec = self.server.state.oauth.register_client(body)
+        except ValueError as exc:
+            self._send_json(400, {"error": "invalid_client_metadata", "error_description": str(exc)})
+            return
+        self._send_json(201, rec)
+
+    def _handle_oauth_authorize_get(self, query: Dict[str, List[str]]) -> None:
+        response_type = (query.get("response_type") or [""])[0]
+        client_id = (query.get("client_id") or [""])[0].strip()
+        redirect_uri = (query.get("redirect_uri") or [""])[0].strip()
+        state = (query.get("state") or [""])[0]
+        scope = (query.get("scope") or ["mcp:tools"])[0]
+        code_challenge = (query.get("code_challenge") or [""])[0]
+        code_challenge_method = (query.get("code_challenge_method") or ["S256"])[0]
+        resource = (query.get("resource") or [""])[0]
+
+        if response_type != "code":
+            self._send_json(400, {"error": "unsupported_response_type"})
+            return
+        client = self.server.state.oauth.get_client(client_id)
+        if not client:
+            self._send_json(400, {"error": "invalid_client", "error_description": f"Unknown client_id: {client_id}"})
+            return
+        if not self.server.state.oauth.is_redirect_uri_allowed(client, redirect_uri):
+            self._send_json(400, {"error": "invalid_redirect_uri"})
+            return
+
+        page = render_authorize_html(
+            origin=self._public_origin(),
+            client_name=str(client.get("client_name") or client_id),
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            state=state,
+            scope=scope,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            resource=resource,
+        )
+        self._send_html(200, page)
+
+    def _handle_oauth_authorize_post(self) -> None:
+        if not self._check_rate_limit():
+            return
+        form = self._read_form_or_json()
+        if form is None:
+            return
+        client_id = form.get("client_id", "").strip()
+        redirect_uri = form.get("redirect_uri", "").strip()
+        state = form.get("state", "")
+        scope = form.get("scope", "mcp:tools")
+        code_challenge = form.get("code_challenge", "")
+        code_challenge_method = form.get("code_challenge_method", "S256")
+        resource = form.get("resource", "")
+        decision = form.get("decision", "deny")
+        admin_secret = form.get("admin_secret", "")
+
+        client = self.server.state.oauth.get_client(client_id)
+        if not client or not self.server.state.oauth.is_redirect_uri_allowed(client, redirect_uri):
+            self._send_json(400, {"error": "invalid_request"})
+            return
+
+        sep = "&" if "?" in redirect_uri else "?"
+        if decision != "approve":
+            params = {"error": "access_denied"}
+            if state:
+                params["state"] = state
+            self._send_redirect(f"{redirect_uri}{sep}{urllib.parse.urlencode(params)}")
+            return
+
+        if not self.server.state.oauth.verify_admin_secret(admin_secret):
+            self.server.state.rate_limiter.record_failure(self._client_ip())
+            page = render_authorize_html(
+                origin=self._public_origin(),
+                client_name=str(client.get("client_name") or client_id),
+                client_id=client_id,
+                redirect_uri=redirect_uri,
+                state=state,
+                scope=scope,
+                code_challenge=code_challenge,
+                code_challenge_method=code_challenge_method,
+                resource=resource,
+                error_msg="CLIENT_TOKEN 不正确，请重新输入 / Invalid CLIENT_TOKEN.",
+            )
+            self._send_html(401, page)
+            return
+
+        code = self.server.state.oauth.issue_code(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            scope=scope,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            resource=resource,
+        )
+        params = {"code": code}
+        if state:
+            params["state"] = state
+        self._send_redirect(f"{redirect_uri}{sep}{urllib.parse.urlencode(params)}")
+
+    def _extract_oauth_client_creds(self, form: Dict[str, str]) -> Tuple[str, str]:
+        client_id = form.get("client_id", "").strip()
+        client_secret = form.get("client_secret", "").strip()
+        auth = self.headers.get("Authorization", "")
+        if auth.startswith("Basic "):
+            try:
+                decoded = base64.b64decode(auth[6:].strip()).decode("utf-8")
+                if ":" in decoded:
+                    cid, csec = decoded.split(":", 1)
+                    client_id = client_id or urllib.parse.unquote_plus(cid)
+                    client_secret = client_secret or urllib.parse.unquote_plus(csec)
+            except Exception:
+                pass
+        return client_id, client_secret
+
+    def _handle_oauth_token(self) -> None:
+        form = self._read_form_or_json()
+        if form is None:
+            return
+        grant_type = form.get("grant_type", "").strip()
+        client_id, client_secret = self._extract_oauth_client_creds(form)
+
+        if grant_type == "authorization_code":
+            tokens, err = self.server.state.oauth.exchange_code(
+                code=form.get("code", "").strip(),
+                client_id=client_id,
+                client_secret=client_secret,
+                redirect_uri=form.get("redirect_uri", "").strip(),
+                code_verifier=form.get("code_verifier", "").strip(),
+            )
+        elif grant_type == "refresh_token":
+            tokens, err = self.server.state.oauth.refresh(
+                refresh_token=form.get("refresh_token", "").strip(),
+                client_id=client_id,
+                client_secret=client_secret,
+            )
+        else:
+            self._send_json(400, {"error": "unsupported_grant_type"})
+            return
+
+        if not tokens:
+            self._send_json(400, {"error": err or "invalid_grant"})
+            return
+        self._send_json(200, tokens, extra_headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
+
+    # ---------------- MCP Handler ----------------
+
     def _handle_mcp(self, body: Dict[str, Any]) -> None:
-        """Minimal standards-compliant Streamable HTTP MCP (JSON-RPC 2.0) endpoint."""
+        """Standards-compliant Streamable HTTP MCP (JSON-RPC 2.0) endpoint."""
         if body.get("jsonrpc") != "2.0" or "method" not in body:
             self._send_json(
                 400,
@@ -477,20 +746,24 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
 
         if method == "initialize":
+            req_ver = str(params.get("protocolVersion") or "")
+            ver = req_ver if req_ver in SUPPORTED_MCP_VERSIONS else DEFAULT_MCP_PROTOCOL_VERSION
+            session_id = self.headers.get("Mcp-Session-Id") or uuid.uuid4().hex
             self._send_json(
                 200,
                 {
                     "jsonrpc": "2.0",
                     "id": req_id,
                     "result": {
-                        "protocolVersion": MCP_PROTOCOL_VERSION,
-                        "capabilities": {"tools": {}},
+                        "protocolVersion": ver,
+                        "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {
                             "name": "http_only-sandbox-bridge",
                             "version": __version__,
                         },
                     },
                 },
+                extra_headers={"Mcp-Session-Id": session_id},
             )
             return
 
@@ -559,6 +832,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 status, res = self._dispatch_to_node_raw(
                     node_id, "file_write", args, timeout=45.0
                 )
+            elif tool_name == "edit_file":
+                status, res = self._dispatch_to_node_raw(
+                    node_id, "file_edit", args, timeout=45.0
+                )
             else:
                 self._send_json(
                     200,
@@ -595,10 +872,38 @@ class RelayHandler(BaseHTTPRequestHandler):
             },
         )
 
+    # ---------------- HTTP Method Dispatch ----------------
+
+    def do_OPTIONS(self) -> None:
+        self._send_empty(204)
+
+    def do_DELETE(self) -> None:
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path.rstrip("/") or "/"
+        if path == "/mcp":
+            if not self._auth_client():
+                return
+            self._send_empty(200)
+            return
+        self._send_json(404, {"error": "Not found"})
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         query = urllib.parse.parse_qs(parsed.query)
+
+        # Public OAuth 2.1 discovery & authorization UI
+        if path in ("/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp"):
+            self._send_json(200, build_protected_resource_metadata(self._public_origin()))
+            return
+
+        if path in ("/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"):
+            self._send_json(200, build_authorization_server_metadata(self._public_origin()))
+            return
+
+        if path == "/oauth/authorize":
+            self._handle_oauth_authorize_get(query)
+            return
 
         if path == "/health":
             online = self.server.state.online_node_ids()
@@ -617,10 +922,10 @@ class RelayHandler(BaseHTTPRequestHandler):
                 {
                     "service": "http_only-sandbox-bridge",
                     "version": __version__,
-                    "auth": "Authorization: Bearer <CLIENT_TOKEN>",
+                    "auth": "Authorization: Bearer <CLIENT_TOKEN> OR OAuth 2.1 (/.well-known/oauth-protected-resource)",
                     "endpoints": {
                         "GET /health": "Public health check (returns online_node_count)",
-                        "GET /nodes": "List connected container workers with metadata",
+                        "GET /nodes": "List connected workers with metadata (OS, shell, accelerators)",
                         "POST /exec": "Sync shell command: {cmd, cwd?, timeout?, env?, node_id?}",
                         "POST /jobs": "Start async background job: {cmd, cwd?, env?, node_id?}",
                         "GET /jobs": "List tracked async jobs (?node_id=...)",
@@ -628,8 +933,9 @@ class RelayHandler(BaseHTTPRequestHandler):
                         "POST /jobs/<id>/kill": "Kill a running job: {force?: bool, node_id?}",
                         "GET /file": "Read file: ?path=...&encoding=utf-8|base64&offset=0&limit=262144&node_id=...",
                         "PUT /file": "Write file atomically: {path, content, encoding?, mkdir?, node_id?}",
-                        "POST /mcp": "Streamable HTTP MCP endpoint (JSON-RPC 2.0: initialize, tools/list, tools/call)",
-                        "GET /bootstrap/worker.py": "Download standalone zero-dependency container worker script",
+                        "POST /file/edit": "In-place text replacement: {path, old_text, new_text, replace_all?, node_id?}",
+                        "POST /mcp": "Streamable HTTP MCP endpoint (OAuth 2.1 + Bearer, JSON-RPC 2.0)",
+                        "GET /bootstrap/worker.py": "Download standalone cross-platform worker script (Linux/WSL/macOS/Windows)",
                     },
                     "examples": {
                         "exec": 'curl -sS -X POST "$BASE/exec" -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" -d \'{"cmd":"pwd && ls -la"}\'',
@@ -676,6 +982,11 @@ class RelayHandler(BaseHTTPRequestHandler):
             return
 
         if not self._auth_client():
+            return
+
+        if path == "/mcp":
+            # Streamable HTTP MCP: server does not offer unsolicited SSE stream
+            self._send_json(405, {"error": "Method Not Allowed: use POST /mcp"})
             return
 
         node_id = query.get("node_id", [None])[0]
@@ -734,6 +1045,18 @@ class RelayHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+
+        # Public OAuth 2.1 endpoints (do not require Bearer token)
+        if path == "/oauth/register":
+            self._handle_oauth_register()
+            return
+        if path == "/oauth/authorize":
+            self._handle_oauth_authorize_post()
+            return
+        if path == "/oauth/token":
+            self._handle_oauth_token()
+            return
+
         body = self._read_json()
         if body is None:
             return
@@ -794,6 +1117,10 @@ class RelayHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if path == "/file/edit":
+            self._dispatch_to_node(node_id, "file_edit", body, timeout=45.0)
+            return
+
         self._send_json(404, {"error": "Not found"})
 
     def do_PUT(self) -> None:
@@ -813,10 +1140,11 @@ class RelayHandler(BaseHTTPRequestHandler):
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="VPS-side zero-dependency HTTP Relay for http_only-sandbox-bridge"
+        description="VPS-side zero-dependency HTTP Relay & OAuth 2.1 MCP Server for http_only-sandbox-bridge"
     )
     parser.add_argument("--host", default=os.environ.get("RELAY_HOST", "0.0.0.0"))
     parser.add_argument("--port", type=int, default=int(os.environ.get("RELAY_PORT", "8765")))
+    parser.add_argument("--public-url", default=os.environ.get("PUBLIC_URL", ""))
     parser.add_argument("--client-token", default=os.environ.get("CLIENT_TOKEN", ""))
     parser.add_argument("--worker-token", default=os.environ.get("WORKER_TOKEN", ""))
     parser.add_argument(
@@ -829,6 +1157,21 @@ def main() -> None:
         "--audit-log",
         default=os.environ.get("RELAY_AUDIT_LOG", ""),
         help="Optional JSONL path to record all client requests",
+    )
+    parser.add_argument(
+        "--oauth-state-file",
+        default=os.environ.get("OAUTH_STATE_FILE", ""),
+        help="Optional JSON path to persist OAuth 2.1 clients and tokens across restarts",
+    )
+    parser.add_argument(
+        "--oauth-client-id",
+        default=os.environ.get("OAUTH_CLIENT_ID", DEFAULT_STATIC_CLIENT_ID),
+        help="Optional pre-configured static OAuth Client ID (default: sandbox-bridge)",
+    )
+    parser.add_argument(
+        "--oauth-client-secret",
+        default=os.environ.get("OAUTH_CLIENT_SECRET", ""),
+        help="Optional pre-configured static OAuth Client Secret (default: CLIENT_TOKEN)",
     )
     parser.add_argument(
         "--trust-proxy",
@@ -855,6 +1198,10 @@ def main() -> None:
         audit_log_path=args.audit_log.strip() or None,
         trust_proxy=args.trust_proxy,
         rate_limit_max_failures=args.rate_limit_failures,
+        public_url=args.public_url,
+        oauth_state_file=args.oauth_state_file.strip() or None,
+        oauth_client_id=args.oauth_client_id,
+        oauth_client_secret=args.oauth_client_secret.strip() or None,
     )
     server = RelayHTTPServer((args.host, args.port), state)
 
@@ -866,6 +1213,8 @@ def main() -> None:
         scheme = "https"
 
     log("INFO", f"Relay v{__version__} listening on {scheme}://{args.host}:{args.port}")
+    if args.public_url:
+        log("INFO", f"Public URL / OAuth Issuer: {args.public_url}")
     log("INFO", f"CLIENT_TOKEN={client_token}")
     log("INFO", f"WORKER_TOKEN={worker_token}")
     if args.client_token_ttl > 0:

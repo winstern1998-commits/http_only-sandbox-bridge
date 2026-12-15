@@ -86,6 +86,7 @@ if [[ "${1:-}" == "status" ]]; then
         source "$ENV_FILE"
         URL="${PUBLIC_URL:-http://127.0.0.1:${RELAY_PORT:-8765}}"
         echo "  Public URL:  ${URL}"
+        echo "  MCP (OAuth): ${URL}/mcp  (Gemini Custom Connector: Client ID optional / sandbox-bridge)"
         echo "  Local Bind:  ${RELAY_HOST:-127.0.0.1}:${RELAY_PORT:-8765}"
         python3 - "${RELAY_PORT:-8765}" "${CLIENT_TOKEN:-}" "${RELAY_TLS_CERT:-}" "${STARTED_AT:-0}" "${CLIENT_TOKEN_TTL:-0}" "$LANG_ARG" << 'PYST' || true
 import json, ssl, sys, time, urllib.request
@@ -328,11 +329,13 @@ CMD=(
   python3 -m bridge.relay
   --host "$HOST"
   --port "$PORT"
+  --public-url "$PUBLIC_URL"
   --client-token "$CLIENT_TOKEN"
   --worker-token "$WORKER_TOKEN"
   --client-token-ttl "$CLIENT_TOKEN_TTL"
   --rate-limit-failures "$RATE_LIMIT"
   --audit-log "$AUDIT_LOG"
+  --oauth-state-file "$ROOT_DIR/.oauth_state.json"
 )
 if [[ "$TRUST_PROXY" -eq 1 ]]; then
   CMD+=("--trust-proxy")

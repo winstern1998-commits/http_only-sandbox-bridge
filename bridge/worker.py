@@ -47,7 +47,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 IS_WINDOWS = os.name == "nt"
 
@@ -604,6 +604,8 @@ class TaskExecutor:
                 return self._handle_file_read(payload)
             if action == "file_write":
                 return self._handle_file_write(payload)
+            if action == "file_edit":
+                return self._handle_file_edit(payload)
             return 400, {"error": f"Unsupported action: {action}"}
         except Exception as exc:
             return 500, {"error": f"Worker execution error: {exc}"}
@@ -759,6 +761,61 @@ class TaskExecutor:
                 pass
             return 500, {"error": f"Write failed: {exc}"}
         return 200, {"path": str(target), "bytes_written": len(raw_bytes)}
+
+
+    def _handle_file_edit(self, body: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        raw_p = body.get("path")
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            return 400, {"error": "'path' is required"}
+        old_text = body.get("old_text")
+        new_text = body.get("new_text")
+        if not isinstance(old_text, str) or old_text == "":
+            return 400, {"error": "'old_text' must be a non-empty string"}
+        if not isinstance(new_text, str):
+            return 400, {"error": "'new_text' must be a string"}
+        replace_all = bool(body.get("replace_all", False))
+
+        target, err = self._resolve_path(raw_p)
+        if target is None:
+            return 403, {"error": err}
+        if not target.exists() or not target.is_file():
+            return 404, {"error": f"File not found: {target}"}
+
+        raw_bytes = target.read_bytes()
+        try:
+            content = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            return 400, {"error": f"File is not valid UTF-8: {exc}"}
+
+        count = content.count(old_text)
+        if count == 0:
+            return 409, {"error": "'old_text' not found in file", "path": str(target)}
+        if count > 1 and not replace_all:
+            return 409, {
+                "error": f"'old_text' matched {count} times; pass replace_all=true or provide more context",
+                "matches": count,
+                "path": str(target),
+            }
+
+        updated = content.replace(old_text, new_text) if replace_all else content.replace(old_text, new_text, 1)
+        replaced = count if replace_all else 1
+        out_bytes = updated.encode("utf-8")
+        fd, tmp_name = tempfile.mkstemp(dir=str(target.parent), prefix=".tmp_bridge_")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(out_bytes)
+            os.replace(tmp_name, target)
+        except Exception as exc:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            return 500, {"error": f"Edit write failed: {exc}"}
+        return 200, {
+            "path": str(target),
+            "replacements": replaced,
+            "bytes_written": len(out_bytes),
+        }
 
 
 class WorkerClient:
