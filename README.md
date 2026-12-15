@@ -1,7 +1,7 @@
 # http_only-sandbox-bridge
 
 > **VPS 单点部署，容器零 `git` 一键接入。**  
-> 仅需一台带公网 IP 的 VPS，让任何“只开放出站 HTTP/HTTPS 的云端 AI 沙盒”或支持远程 MCP 的客户端，安全、稳定、拿来即用地在你的内网 K8s 容器 / GPU / NPU / WSL 环境里执行命令与读写文件。
+> 仅需一台带公网 IP 的 VPS，让任何“只开放出站 HTTP/HTTPS 的云端 AI 沙盒”或支持远程 MCP 的客户端，安全、稳定、拿来即用地在你的内网 K8s 容器 / GPU / NPU / WSL / 原生 Windows (PowerShell) 环境里执行命令与读写文件。
 
 [English README](./README_EN.md)
 
