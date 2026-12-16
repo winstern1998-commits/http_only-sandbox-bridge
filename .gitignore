@@ -5,6 +5,7 @@ __pycache__/
 *.pid
 .*.pid
 .bridge.env
+.oauth_state.json
 .tls/
 .env
 .venv/

@@ -259,8 +259,14 @@ fi
 python3 -c 'import sys; assert sys.version_info >= (3, 8), "Python 3.8+ required"'
 
 if [[ "$REUSE_TOKENS" -eq 1 && -f "$ENV_FILE" ]]; then
+  _CLI_PUBLIC_URL="$PUBLIC_URL"
+  _CLI_CLIENT_TOKEN="$CLIENT_TOKEN"
+  _CLI_WORKER_TOKEN="$WORKER_TOKEN"
   # shellcheck disable=SC1090
   source "$ENV_FILE"
+  [[ -n "$_CLI_PUBLIC_URL" ]] && PUBLIC_URL="$_CLI_PUBLIC_URL"
+  [[ -n "$_CLI_CLIENT_TOKEN" ]] && CLIENT_TOKEN="$_CLI_CLIENT_TOKEN"
+  [[ -n "$_CLI_WORKER_TOKEN" ]] && WORKER_TOKEN="$_CLI_WORKER_TOKEN"
 fi
 
 if [[ -z "$CLIENT_TOKEN" ]]; then
