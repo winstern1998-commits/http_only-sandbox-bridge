@@ -5,6 +5,31 @@
 
 [中文文档](./README.md)
 
+## Architecture Overview
+
+```mermaid
+flowchart LR
+    U["👤 User<br/>Natural-Language Prompts"] <-->|"Interactive Chat / Approval"| G["✨ Gemini Web<br/>Task / Chat Mode<br/>Native Custom MCP Connector"]
+
+    subgraph VPS["☁️ Public VPS (Only Machine Holding the Repo)"]
+        P["🔒 HTTPS Entry<br/>Caddy / Cloudflare / Quick Tunnel"] --> R["⚡ Bridge Relay & MCP Server<br/>127.0.0.1:8765<br/>OAuth 2.1 + Streamable HTTP /mcp"]
+    end
+
+    G <-->|"HTTPS + OAuth 2.1<br/>POST /mcp (or REST API)"| P
+
+    subgraph NODES["🖥️ Managed Machines Behind NAT (Zero git · No SSH · No Public IP)"]
+        W1["🐳 K8s Pod<br/>GPU / Ascend NPU"]
+        W2["🐧 WSL2 / Linux / NAS"]
+        W3["🪟 Native Windows<br/>PowerShell UTF-8"]
+    end
+
+    W1 <-->|"Outbound HTTPS Long-Polling<br/>standalone worker.py"| R
+    W2 <-->|"Outbound HTTPS Long-Polling<br/>standalone worker.py"| R
+    W3 <-->|"Outbound HTTPS Long-Polling<br/>standalone worker.py"| R
+```
+
+> **How it works**: You interact with **Gemini Web (Task / Chat mode)** via its native Custom MCP Connector; the **MCP Server (Relay)** runs on your VPS; each target machine runs the standalone `worker.py` over an **outbound HTTPS long-polling connection** to execute commands and read/write/edit files without exposing any inbound ports.
+
 ## Prerequisites & Decision Tree
 
 ### Minimum Requirements

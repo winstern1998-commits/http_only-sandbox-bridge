@@ -20,6 +20,33 @@
 
 ---
 
+## 架构总览（一目了然）
+
+```mermaid
+flowchart LR
+    U["👤 用户<br/>自然语言下达任务"] <-->|"对话 / 审批交互"| G["✨ Gemini 网页端<br/>Task 模式 / Chat 模式<br/>配置原生自定义 MCP Connector"]
+
+    subgraph VPS["☁️ 公网 VPS（仅此一处部署完整仓库）"]
+        P["🔒 HTTPS 入口<br/>Caddy / Cloudflare / Quick Tunnel"] --> R["⚡ Bridge Relay & MCP Server<br/>127.0.0.1:8765<br/>OAuth 2.1 + Streamable HTTP /mcp"]
+    end
+
+    G <-->|"HTTPS + OAuth 2.1<br/>POST /mcp（或 REST API）"| P
+
+    subgraph NODES["🖥️ 内网 / NAT 后的受控机（零 git · 免 SSH · 免公网 IP）"]
+        W1["🐳 K8s Pod<br/>GPU / 昇腾 NPU"]
+        W2["🐧 WSL2 / Linux / NAS"]
+        W3["🪟 原生 Windows<br/>PowerShell UTF-8"]
+    end
+
+    W1 <-->|"主动出站 HTTPS 长轮询<br/>单文件 worker.py"| R
+    W2 <-->|"主动出站 HTTPS 长轮询<br/>单文件 worker.py"| R
+    W3 <-->|"主动出站 HTTPS 长轮询<br/>单文件 worker.py"| R
+```
+
+> **核心链路**：你只需在 **Gemini 网页端（Task / Chat 模式）** 通过原生 MCP 与 AI 对话交互；**MCP Server（Relay）** 跑在公网 VPS 上；各个内网受控机仅需运行单文件 `worker.py` **主动出站与 VPS 保持长轮询连接**，即可实时接收并执行命令、读写与编辑文件。
+
+---
+
 ## 2. 前置条件与 30 秒选型决策树
 
 ### 硬性必要条件

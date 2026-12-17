@@ -118,6 +118,12 @@ try:
         nodes = data.get("nodes", [])
         online = [n["node_id"] for n in nodes if n.get("online")]
         print(f"  Online Nodes ({len(online)}): {', '.join(online) if online else 'none'}")
+        hb_note = (
+            "  (Note: stopped workers take up to ~75s heartbeat timeout to disappear from this list)"
+            if lang == "en"
+            else "  （注：节点停止后最长约 75s 心跳超时才会从在线列表移除）"
+        )
+        print(hb_note)
 except Exception as exc:
     print(f"  [WARN] Could not query local /nodes: {exc}")
 PYST
